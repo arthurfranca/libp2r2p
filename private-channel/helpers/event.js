@@ -47,7 +47,20 @@ export function readChunkTag (event) {
   return { index, total }
 }
 
-export function makeRouterEvent ({ pubkey, senderPubkey, imkcPubkey, imkcProof, receiverPubkey, chunkIndex, chunkTotal, fileChunkIndex, content }) {
+export const NOT_SEEDABLE_TAG = 'ns'
+
+export function isRouterSeedable (event) {
+  const tags = event?.tags
+  if (!Array.isArray(tags)) return true
+  for (const tag of tags) {
+    if (!Array.isArray(tag) || tag[0] !== NOT_SEEDABLE_TAG) continue
+    if (tag.length === 1 || tag[1] === '1') return false
+  }
+  return true
+}
+
+export function makeRouterEvent ({ pubkey, senderPubkey, imkcPubkey, imkcProof, receiverPubkey, chunkIndex, chunkTotal, fileChunkIndex, seedable = true, content }) {
+  if (typeof seedable !== 'boolean') throw new ValidationError('INVALID_SEEDABLE')
   const tags = [['f', senderPubkey]]
   if (imkcPubkey) {
     if (!imkcProof) throw new ValidationError('INVALID_IMKC_PROOF')
@@ -59,6 +72,7 @@ export function makeRouterEvent ({ pubkey, senderPubkey, imkcPubkey, imkcProof, 
   }
   tags.push(['c', String(chunkIndex), String(chunkTotal)])
   if (receiverPubkey) tags.push(['p', receiverPubkey])
+  if (!seedable) tags.push([NOT_SEEDABLE_TAG])
   return { kind: ROUTER_KIND, pubkey, created_at: nowSeconds(), tags, content }
 }
 

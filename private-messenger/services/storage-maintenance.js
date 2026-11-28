@@ -1,4 +1,5 @@
 import { run } from '../../idb/index.js'
+import { withRecoverableLock } from '../../helpers/recoverable-lock.js'
 import { cleanupReceivedChunkStorage } from '../../private-channel/services/received-chunks.js'
 import { cleanupTemporaryStorage } from '../../temporary-storage/index.js'
 import { DEFAULT_STALE_CHANNEL_SECONDS } from '../constants/index.js'
@@ -8,12 +9,14 @@ const REGISTRY_VERSION = 1
 const STORAGE_SETS_STORE = 'storageSets'
 const LEASES_STORE = 'leases'
 const LOCK_NAME = 'libp2r2p:private-messenger:storage-maintenance'
+const LOCK_LEASE_MS = 15_000
+const LOCK_HEARTBEAT_MS = 5_000
+const DELETE_DATABASE_BLOCKED_TIMEOUT_MS = 5_000
 const LEASE_MS = 2 * 60 * 60 * 1000 // 2 hours
 const DEFAULT_IDENTITY_STORAGE_RETENTION_SECONDS = 60 * 24 * 60 * 60
 const MAX_RETENTION_SECONDS = Math.floor(Number.MAX_SAFE_INTEGER / 1000)
 const MAX_RETRY_MS = 5 * 60 * 1000
 
-const localLocks = new WeakMap()
 const retryTimers = new WeakMap()
 
 /*
@@ -167,18 +170,16 @@ function storagePolicy (storageSet) {
   }
 }
 
-function withLocalLock (indexedDB, work) {
-  const prior = localLocks.get(indexedDB) || Promise.resolve()
-  const next = prior.catch(() => {}).then(work)
-  localLocks.set(indexedDB, next.catch(() => {}))
-  return next
-}
-
-function withMaintenanceLock (indexedDB, work) {
+function withMaintenanceLock (indexedDB, work, options = {}) {
   if (!indexedDB?.open) return Promise.reject(new Error('IDB_UNAVAILABLE'))
-  const locks = globalThis.navigator?.locks
-  if (typeof locks?.request === 'function') return locks.request(LOCK_NAME, work)
-  return withLocalLock(indexedDB, work)
+  return withRecoverableLock({
+    name: LOCK_NAME,
+    work,
+    fallbackScope: indexedDB,
+    leaseMs: LOCK_LEASE_MS,
+    heartbeatMs: LOCK_HEARTBEAT_MS,
+    ...options
+  })
 }
 
 function storageDatabaseNames (userPubkey) {
@@ -194,27 +195,46 @@ function storageDatabaseNames (userPubkey) {
   ]
 }
 
-function deleteDatabase (indexedDB, name) {
+function deleteDatabase (indexedDB, name, { blockedTimeoutMs = DELETE_DATABASE_BLOCKED_TIMEOUT_MS, signal } = {}) {
   return new Promise(resolve => {
+    let settled = false
+    let blockedTimer = null
+    const finish = value => {
+      if (settled) return
+      settled = true
+      if (blockedTimer != null) clearTimeout(blockedTimer)
+      signal?.removeEventListener('abort', onAbort)
+      resolve(value)
+    }
+    const onAbort = () => finish(false)
+    if (signal?.aborted) {
+      finish(false)
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
     let request
     try {
       request = indexedDB.deleteDatabase(name)
     } catch {
-      resolve(false)
+      finish(false)
       return
     }
-    request.onsuccess = () => resolve(true)
-    request.onerror = () => resolve(false)
-    // A blocked delete request remains live and will continue automatically
-    // after every other connection closes. Keep the maintenance lock until
-    // that definitive success/error instead of scheduling a second request.
-    request.onblocked = () => {}
+    request.onsuccess = () => finish(true)
+    request.onerror = () => finish(false)
+    // A blocked delete request stays live for a bounded grace window so a
+    // closing handle can finish, without pinning the cross-tab maintenance lock
+    // indefinitely if another tab remains open or frozen.
+    request.onblocked = () => {
+      if (blockedTimer != null) return
+      blockedTimer = setTimeout(() => finish(false), blockedTimeoutMs)
+      blockedTimer?.unref?.()
+    }
   })
 }
 
-async function deleteStorageSet (indexedDB, userPubkey) {
+async function deleteStorageSet (indexedDB, userPubkey, options) {
   const results = await Promise.all(storageDatabaseNames(userPubkey)
-    .map(name => deleteDatabase(indexedDB, name)))
+    .map(name => deleteDatabase(indexedDB, name, options)))
   return results.every(Boolean)
 }
 
@@ -277,10 +297,12 @@ async function finishDeleteAttempt (indexedDB, attempted, deleted, now) {
   })
 }
 
-async function maintainRegistry (indexedDB, now) {
+async function maintainRegistry (indexedDB, now, { assertLeader, signal, blockedTimeoutMs } = {}) {
   const due = await markAndListDueStorageSets(indexedDB, now)
   for (const storageSet of due) {
-    const deleted = await deleteStorageSet(indexedDB, storageSet.userPubkey)
+    assertLeader?.()
+    const deleted = await deleteStorageSet(indexedDB, storageSet.userPubkey, { blockedTimeoutMs, signal })
+    assertLeader?.()
     await finishDeleteAttempt(indexedDB, storageSet, deleted, now)
   }
   const nextAttemptAt = await withRegistryTransaction(indexedDB, 'readonly', async tx => {
@@ -314,11 +336,16 @@ function schedulePendingRetry (indexedDB, temporaryStorageArea, nextAttemptAt, n
 export async function maintainPrivateMessengerStorage ({
   indexedDB = globalThis.indexedDB,
   temporaryStorageArea = globalThis.sessionStorage,
-  now = Date.now()
+  now = Date.now(),
+  blockedTimeoutMs = DELETE_DATABASE_BLOCKED_TIMEOUT_MS
 } = {}) {
   if (temporaryStorageArea) cleanupTemporaryStorage({ storageArea: temporaryStorageArea })
   await cleanupReceivedChunkStorage({ indexedDB, now })
-  const result = await withMaintenanceLock(indexedDB, () => maintainRegistry(indexedDB, now))
+  const result = await withMaintenanceLock(
+    indexedDB,
+    ({ assertLeader, signal }) => maintainRegistry(indexedDB, now, { assertLeader, signal, blockedTimeoutMs }),
+    { ifAvailableOnly: true, skippedValue: { processed: 0, nextAttemptAt: null } }
+  )
   schedulePendingRetry(indexedDB, temporaryStorageArea, result.nextAttemptAt, now)
   return result.processed
 }

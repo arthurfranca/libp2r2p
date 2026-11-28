@@ -27,10 +27,11 @@ import {
   preparedChunks
 } from './helpers/chunks.js'
 import { EXPIRATION_SECONDS, MAX_EVENT_BYTES, NYM_CARRIER_KIND, PRIVATE_BROADCAST_KIND, ROUTER_KIND } from './constants/index.js'
-import { eventByteLength, hasImkcTag, makeNymCarrierEvent, makeRouterEvent, nowSeconds, readChunkTag, readFileChunkIndex, readIdTag, readImkcProof, readImkcTag, readReceiverTag, readSenderTag } from './helpers/event.js'
+import { eventByteLength, hasImkcTag, isRouterSeedable, makeNymCarrierEvent, makeRouterEvent, nowSeconds, readChunkTag, readFileChunkIndex, readIdTag, readImkcProof, readImkcTag, readReceiverTag, readSenderTag } from './helpers/event.js'
 import { createReceivedChunkStore, DEFAULT_RECEIVED_CHUNK_MAX_BYTES, DEFAULT_RECEIVED_CHUNK_TTL_MS } from './services/received-chunks.js'
 
 export { EXPIRATION_SECONDS, MAX_EVENT_BYTES, NYM_CARRIER_KIND, PRIVATE_BROADCAST_KIND, ROUTER_KIND } from './constants/index.js'
+export { isRouterSeedable } from './helpers/event.js'
 
 const DEFAULT_IGNORED_GROUP_TTL_MS = 30 * 60 * 1000
 const DEFAULT_IGNORED_GROUP_MAX_ENTRIES = 5000
@@ -173,7 +174,8 @@ async function validatePreparedPublication ({ privateChannelSigner, senderSigner
   return publicationReceivers
 }
 
-async function * wrapPreparedEvents ({ privateChannelSigner, senderSigner, event, receivers, receiverTag, fileChunkIndex, onPreparedSeed, onPreparedPublication, deletionPubkey, expirationSeconds = EXPIRATION_SECONDS, context, preparedPublication }) {
+async function * wrapPreparedEvents ({ privateChannelSigner, senderSigner, event, receivers, receiverTag, fileChunkIndex, seedable = true, onPreparedSeed, onPreparedPublication, deletionPubkey, expirationSeconds = EXPIRATION_SECONDS, context, preparedPublication }) {
+  if (typeof seedable !== 'boolean') throw new ValidationError('INVALID_SEEDABLE')
   let publication = preparedPublication
   if (publication) {
     await validatePreparedPublication({ privateChannelSigner, senderSigner, event, receivers, preparedPublication: publication })
@@ -184,15 +186,19 @@ async function * wrapPreparedEvents ({ privateChannelSigner, senderSigner, event
     const routerReceiverTag = receiverTag ?? (receiverPubkeyList.length === 1 ? receiverPubkeyList[0] : '')
     const rowIndexes = preparedRowIndexesForReceivers(context.preparedRows, receivers)
     const total = preparedChunkCount(context.preparedRows, rowIndexes)
-    const seedRouter = makeRouterEvent({ pubkey: routerPubkey, senderPubkey: context.senderPubkey, imkcPubkey: context.imkcPubkey, imkcProof: context.imkcProof, receiverPubkey: routerReceiverTag, chunkIndex: 0, chunkTotal: 1, fileChunkIndex, content: '' })
-    const payloadRow = readPreparedRow(context.preparedRows, 0)
-    const seeds = rowIndexes.map(rowIndex => ({ channelPubkey: context.channelPubkey, router: seedRouter, jsonl: `${payloadRow}\n${readPreparedRow(context.preparedRows, rowIndex)}\n` }))
+    const seedRouter = seedable
+      ? makeRouterEvent({ pubkey: routerPubkey, senderPubkey: context.senderPubkey, imkcPubkey: context.imkcPubkey, imkcProof: context.imkcProof, receiverPubkey: routerReceiverTag, chunkIndex: 0, chunkTotal: 1, fileChunkIndex, seedable, content: '' })
+      : null
+    const payloadRow = seedable ? readPreparedRow(context.preparedRows, 0) : ''
+    const seeds = seedable
+      ? rowIndexes.map(rowIndex => ({ channelPubkey: context.channelPubkey, router: seedRouter, jsonl: `${payloadRow}\n${readPreparedRow(context.preparedRows, rowIndex)}\n` }))
+      : []
     const events = []
     let index = 0
     for (const content of preparedChunks(context.preparedRows, rowIndexes)) {
       const router = finalizeEvent(makeRouterEvent({
         pubkey: routerPubkey, senderPubkey: context.senderPubkey, imkcPubkey: context.imkcPubkey,
-        imkcProof: context.imkcProof, receiverPubkey: routerReceiverTag, fileChunkIndex,
+        imkcProof: context.imkcProof, receiverPubkey: routerReceiverTag, fileChunkIndex, seedable,
         chunkIndex: index++, chunkTotal: total, content
       }), routerSeckey)
       const createdAt = nowSeconds()
@@ -209,14 +215,15 @@ async function * wrapPreparedEvents ({ privateChannelSigner, senderSigner, event
   onPreparedPublication?.(publication)
   // The callback commits recovery data before any bytes leave this publisher.
   // A session commits its encrypted journal; a direct messenger commits seeds.
-  if (onPreparedSeed) {
+  if (seedable && onPreparedSeed) {
     for (const seed of publication.seeds) await onPreparedSeed({ ...seed, publication })
   }
   yield * publication.events
 }
 
 // Streaming version of wrapEvent
-export async function * wrapEvents ({ senderSigner, imkcSigner, privateChannelSigner = senderSigner, privateChannelReaderPubkey, receivers, receiverTag, fileChunkIndex, onPreparedSeed, onPreparedPublication, deletionPubkey, event, expirationSeconds = EXPIRATION_SECONDS, temporaryStorageArea, _getIykcProofs = getIykcProofs, preparedPublication, preparedPublications }) {
+export async function * wrapEvents ({ senderSigner, imkcSigner, privateChannelSigner = senderSigner, privateChannelReaderPubkey, receivers, receiverTag, fileChunkIndex, seedable = true, onPreparedSeed, onPreparedPublication, deletionPubkey, event, expirationSeconds = EXPIRATION_SECONDS, temporaryStorageArea, _getIykcProofs = getIykcProofs, preparedPublication, preparedPublications }) {
+  if (typeof seedable !== 'boolean') throw new ValidationError('INVALID_SEEDABLE')
   const normalizedDeletionPubkey = normalizeDeletionPubkey(deletionPubkey)
   const prepared = normalizePreparedPublications({ preparedPublication, preparedPublications })
   if (prepared.length > 1) throw new ValidationError('INVALID_PREPARED_PUBLICATIONS')
@@ -234,7 +241,7 @@ export async function * wrapEvents ({ senderSigner, imkcSigner, privateChannelSi
       _getIykcProofs
     })
   try {
-    yield * wrapPreparedEvents({ privateChannelSigner, senderSigner, event, receivers, receiverTag, fileChunkIndex, onPreparedSeed, onPreparedPublication, deletionPubkey: normalizedDeletionPubkey, expirationSeconds, context, preparedPublication: publication })
+    yield * wrapPreparedEvents({ privateChannelSigner, senderSigner, event, receivers, receiverTag, fileChunkIndex, seedable, onPreparedSeed, onPreparedPublication, deletionPubkey: normalizedDeletionPubkey, expirationSeconds, context, preparedPublication: publication })
   } finally {
     if (context) cleanupEnvelopeRows(context.preparedRows)
   }
@@ -687,7 +694,9 @@ function relayMapForReceivers (relayToReceivers, receivers) {
   return relays
 }
 
-export async function publish ({ senderSigner, imkcSigner, privateChannelSigner = senderSigner, privateChannelReaderPubkey, receivers, receiverTag, fileChunkIndex, onPreparedSeed, useBulkPacing = false, deletionPubkey, event, relays, relayToReceivers, recoveryRelays, expirationSeconds, temporaryStorageArea, _getIykcProofs = getIykcProofs, _publish = sendToRelays, preparedPublication, preparedPublications }) {
+export async function publish ({ senderSigner, imkcSigner, privateChannelSigner = senderSigner, privateChannelReaderPubkey, receivers, receiverTag, fileChunkIndex, seedable = true, onPreparedSeed, useBulkPacing = false, deletionPubkey, event, relays, relayToReceivers, recoveryRelays, expirationSeconds, temporaryStorageArea, _getIykcProofs = getIykcProofs, _publish = sendToRelays, preparedPublication, preparedPublications }) {
+  if (typeof seedable !== 'boolean') throw new ValidationError('INVALID_SEEDABLE')
+  const effectiveOnPreparedSeed = seedable ? onPreparedSeed : undefined
   const normalizedDeletionPubkey = normalizeDeletionPubkey(deletionPubkey)
   const results = []
   const requestedReceivers = receiverPubkeys(receivers)
@@ -710,8 +719,8 @@ export async function publish ({ senderSigner, imkcSigner, privateChannelSigner 
       })
       const targeted = publicationReceivers.filter(pubkey => requested.has(pubkey))
       for (const pubkey of targeted) covered.add(pubkey)
-      if (onPreparedSeed) {
-        for (const seed of publication.seeds) await onPreparedSeed({ ...seed, publication })
+      if (effectiveOnPreparedSeed) {
+        for (const seed of publication.seeds) await effectiveOnPreparedSeed({ ...seed, publication })
       }
       const targetRelays = relayMapForReceivers(relayToReceivers, targeted) || uniq(relays)
       const publishRelays = withRecoveryRelays(targetRelays, recoveryRelays)
@@ -723,7 +732,7 @@ export async function publish ({ senderSigner, imkcSigner, privateChannelSigner 
         receivers: targeted.map(pubkey => ({ receiverPubkey: pubkey })),
         privateChannelSigner,
         expirationSeconds,
-        onPreparedSeed,
+        onPreparedSeed: effectiveOnPreparedSeed,
         useBulkPacing,
         _publish
       })
@@ -759,7 +768,8 @@ export async function publish ({ senderSigner, imkcSigner, privateChannelSigner 
           receivers: group.receivers,
           receiverTag,
           fileChunkIndex,
-          onPreparedSeed,
+          seedable,
+          onPreparedSeed: effectiveOnPreparedSeed,
           onPreparedPublication: value => { publication = value },
           deletionPubkey: normalizedDeletionPubkey,
           expirationSeconds,
@@ -775,7 +785,7 @@ export async function publish ({ senderSigner, imkcSigner, privateChannelSigner 
           receivers: group.receivers,
           privateChannelSigner,
           expirationSeconds,
-          onPreparedSeed,
+          onPreparedSeed: effectiveOnPreparedSeed,
           useBulkPacing,
           _publish
         })
@@ -797,7 +807,8 @@ export async function publish ({ senderSigner, imkcSigner, privateChannelSigner 
     receivers,
     receiverTag,
     fileChunkIndex,
-    onPreparedSeed,
+    seedable,
+    onPreparedSeed: effectiveOnPreparedSeed,
     onPreparedPublication: value => { publication = value },
     deletionPubkey: normalizedDeletionPubkey,
     event,
@@ -814,7 +825,7 @@ export async function publish ({ senderSigner, imkcSigner, privateChannelSigner 
     receivers,
     privateChannelSigner,
     expirationSeconds,
-    onPreparedSeed,
+    onPreparedSeed: effectiveOnPreparedSeed,
     useBulkPacing,
     _publish
   })
@@ -1101,7 +1112,7 @@ function createProcessor ({
         missing: status.missing
       })
 
-      const shouldSeed = doesModeStoreRecoverySeeds(channelMode)
+      const shouldSeed = doesModeStoreRecoverySeeds(channelMode) && isRouterSeedable(router)
       const sentByReceiver = receiverPubkey && senderPubkey === receiverPubkey
       // Recovery seeders and own-sent messages need the full recipient list;
       // regular leechers can stop as soon as their envelope is decrypted.
@@ -1193,7 +1204,7 @@ function createProcessor ({
         receiverPubkeys,
         onContentKeyUsage
       })
-      if (shouldSeed) await onSeedEvent?.({ recordType: 'routerRow_v1', outer, router: completeRouter, channelPubkey, jsonl, innerEventIdsByRowIndex })
+      if (shouldSeed) await onSeedEvent?.({ recordType: 'routerRow_v1', outer, router: completeRouter, channelPubkey, jsonl, innerEventIdsByRowIndex, event })
       if (event) await onEvent?.(event, outer, { router: completeRouter, channelPubkey, jsonl, ...deliveryInfo(event, senderPubkey) })
 
       await receivedChunks.removeGroup(groupKey)

@@ -658,3 +658,29 @@ put arbitrary relay messages, ciphertext or event payloads in diagnostics.
 Traverse those retained causes when deciding transient versus permanent retry.
 Do not advance recovered coverage or weaken first-ACK semantics when publication
 confirmation is missing or incomplete.
+
+## Non-seedable messages, priority lanes, and recoverable Web Locks
+
+- `makeRouterEvent` and send APIs (`private-channel`, `private-message`,
+  `private-messenger`, `createEventReplyPacker`) accept boolean `seedable = true`.
+  `seedable: false` emits `['ns']` inside the encrypted `kind 26300` router and
+  suppresses `onPreparedSeed`; `isRouterSeedable` treats absence or `['ns', '0']`
+  as seedable and `['ns']` or `['ns', '1']` as non-seedable so both seeders and
+  watchtowers skip `onSeedEvent` without needing recipient keys.
+- Ephemeral control codes (`seederPresence_8mj8`, `missingMessages_ask_8mj8`,
+  `missingMessages_reply_8mj8`, `fileChunksRequest_p5cc`, `fileChunksReply_p5cc`)
+  always send `seedable: false` and are defensively skipped on receive when
+  decrypted even if a legacy/buggy peer omitted `['ns']`. Optional synchronous
+  `resolveInboundSeedable` lets consumers apply the same defensive skip to their
+  own control codes (fail-open with `onError` on invalid results/errors).
+- `nextMessage({ priorities })` and `messages({ priorities })` accept a non-empty
+  subset of `['normal', 'lower', 'lowest']` (validated with
+  `INVALID_DELIVERY_PRIORITIES`), and `supportsPriorityLanes` advertises this
+  capability for concurrent priority drain lanes.
+- `helpers/recoverable-lock.js` backs `storage-maintenance.js` and
+  `file/helpers/catalog.js` with lease-based Web Locks (15s lease / 5s heartbeat)
+  that wait with an `AbortSignal` bounded by `leaseUntil` and steal on expiry so
+  a frozen background tab cannot deadlock initialization. `deleteDatabase` bounds
+  `onblocked` waits (5s default) and reschedules retries instead of pinning the
+  maintenance lock, and background `maintainPrivateMessengerStorage` skips when
+  another active tab holds a valid lease.

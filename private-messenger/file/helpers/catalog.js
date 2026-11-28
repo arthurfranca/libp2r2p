@@ -1,8 +1,10 @@
 import { ValidationError } from '../../../error/index.js'
+import { withRecoverableLock } from '../../../helpers/recoverable-lock.js'
 import { createQueue } from '../../../idb-queue/index.js'
 
-const localLocks = new WeakMap()
 const keyFor = row => `${row.controlChannelPubkey}:${row.fileChannelPubkey}:${row.receiverPubkey}`
+const CATALOG_LOCK_LEASE_MS = 15_000
+const CATALOG_LOCK_HEARTBEAT_MS = 5_000
 
 // A grant contains no payload, key material or retention reference in the file
 // store. Serialize read/merge/write with other coordinators for this identity.
@@ -33,12 +35,13 @@ export function createFileCatalog ({ messenger, now, storage }) {
   let database
   const db = () => (database ??= createQueue({ prefix, indexedDB: messenger._indexedDB, evictionPolicy: 'reject', indexes: { key: { keyPath: 'key', unique: true }, channel: 'fileChannelPubkey' } }))
   function lock (work) {
-    if (globalThis.navigator?.locks?.request) return navigator.locks.request(prefix, work)
-    let locks = localLocks.get(messenger._indexedDB)
-    if (!locks) localLocks.set(messenger._indexedDB, (locks = new Map()))
-    const task = (locks.get(prefix) || Promise.resolve()).catch(() => {}).then(work)
-    locks.set(prefix, task.catch(() => {}))
-    return task
+    return withRecoverableLock({
+      name: prefix,
+      work,
+      fallbackScope: messenger._indexedDB,
+      leaseMs: CATALOG_LOCK_LEASE_MS,
+      heartbeatMs: CATALOG_LOCK_HEARTBEAT_MS
+    })
   }
   function isValid (row) {
     const parent = messenger.channels.get(row.controlChannelPubkey)

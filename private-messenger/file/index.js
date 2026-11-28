@@ -12,9 +12,9 @@ import * as channelTransport from '../../private-channel/index.js'
 import * as messages from '../../private-message/index.js'
 import { readFileChunkIndex } from '../../private-channel/helpers/event.js'
 import { compactSeedRouterRows, compactRecordsFromSeed, createEventReplyPacker, ROUTER_SEED_RECORD_TYPE } from '../recovery/index.js'
+import { FILE_CHUNKS_REQUEST_CODE, FILE_CHUNKS_REPLY_CODE } from '../constants/index.js'
 
-export const FILE_CHUNKS_REQUEST_CODE = 'fileChunksRequest_p5cc'
-export const FILE_CHUNKS_REPLY_CODE = 'fileChunksReply_p5cc'
+export { FILE_CHUNKS_REQUEST_CODE, FILE_CHUNKS_REPLY_CODE }
 export const IRFS_CHUNK_RECORD_TYPE = 'irfsChunk_v1'
 export const AUTO_DOWNLOAD_BYTES = 1024 * 1024
 export const FILE_REQUEST_CHUNKS = 16
@@ -199,6 +199,7 @@ export function createPrivateFileTransfer ({ messenger, resolveChannel, storage,
         code: FILE_CHUNKS_REPLY_CODE,
         idempotencyKey: `${FILE_CHUNKS_REPLY_CODE}:${question.id}:${file.root}`,
         eventsPerChunk: 1,
+        seedable: false,
         recordsFromInput: record => [record]
       })
       for (const index of indices) {
@@ -240,6 +241,7 @@ export function createPrivateFileTransfer ({ messenger, resolveChannel, storage,
           code: FILE_CHUNKS_REPLY_CODE,
           idempotencyKey: `${FILE_CHUNKS_REPLY_CODE}:${question.id}:${file.root}`,
           eventsPerChunk: 1,
+          seedable: false,
           recordsFromInput: row => compactRecordsFromSeed(row, { receiverPubkey: question.pubkey })
         })
       }
@@ -369,7 +371,7 @@ export function createPrivateFileTransfer ({ messenger, resolveChannel, storage,
             requestedSeeders.add(peer)
             requestRoundAt = Date.now() + _hedgeMs
             // The request is on dm; its compact reply is on the file channel.
-            await messenger.ask({ channelPubkey: file.controlChannelPubkey, receiverPubkey: peer, code: FILE_CHUNKS_REQUEST_CODE, payload: { fileChannelPubkey: file.fileChannelPubkey, missingRanges: rangesFor(missing) } }).catch(reportError)
+            await messenger.ask({ channelPubkey: file.controlChannelPubkey, receiverPubkey: peer, code: FILE_CHUNKS_REQUEST_CODE, seedable: false, payload: { fileChannelPubkey: file.fileChannelPubkey, missingRanges: rangesFor(missing) } }).catch(reportError)
           }
           if (!remaining.length && Date.now() - Math.max(lastProgress, requestRoundAt - _hedgeMs) >= _idleMs) {
             const details = {

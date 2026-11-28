@@ -79,7 +79,7 @@ import { classifyEvent, isEphemeralEvent } from '../event/index.js'
 import { createChannelStateStore } from './services/channel-state.js'
 import { normalizeIdempotencyKey, readIdempotencyKey } from '../private-message/helpers/idempotency.js'
 import { eventCreatedAtMs, readMilliseconds } from '../private-message/helpers/timestamp.js'
-import { DEFAULT_STALE_CHANNEL_SECONDS } from './constants/index.js'
+import { DEFAULT_STALE_CHANNEL_SECONDS, FILE_CHUNKS_REPLY_CODE, FILE_CHUNKS_REQUEST_CODE } from './constants/index.js'
 import {
   activatePrivateMessengerStorage,
   DEFAULT_IDENTITY_STORAGE_RETENTION_SECONDS,
@@ -147,6 +147,45 @@ const DELIVERY_PRIORITY = Object.freeze({
   normal: 2
 })
 const DELIVERY_PRIORITY_NAMES = new Set(Object.keys(DELIVERY_PRIORITY))
+const DEFAULT_RESERVE_PRIORITIES = Object.freeze([
+  DELIVERY_PRIORITY.normal,
+  DELIVERY_PRIORITY.lower,
+  DELIVERY_PRIORITY.lowest
+])
+const NON_SEEDABLE_PROTOCOL_CODES = new Set([
+  SEEDER_PRESENCE_CODE,
+  MISSING_MESSAGES_ASK_CODE,
+  MISSING_MESSAGES_REPLY_CODE,
+  FILE_CHUNKS_REQUEST_CODE,
+  FILE_CHUNKS_REPLY_CODE
+])
+
+function assertSeedableOption (seedable) {
+  if (typeof seedable !== 'boolean') throw new ValidationError('INVALID_SEEDABLE')
+}
+
+function resolvedMessageCode (message, code) {
+  if (message && typeof message === 'object' && message.code != null) return String(message.code)
+  return code == null ? '' : String(code)
+}
+
+function normalizeReservePriorities (priorities) {
+  if (priorities === undefined) return DEFAULT_RESERVE_PRIORITIES
+  if (!Array.isArray(priorities) || !priorities.length) {
+    throw new ValidationError('INVALID_DELIVERY_PRIORITIES')
+  }
+  const seen = new Set()
+  const mapped = []
+  for (const name of priorities) {
+    if (typeof name !== 'string' || !DELIVERY_PRIORITY_NAMES.has(name)) {
+      throw new ValidationError('INVALID_DELIVERY_PRIORITIES')
+    }
+    if (seen.has(name)) continue
+    seen.add(name)
+    mapped.push(DELIVERY_PRIORITY[name])
+  }
+  return mapped
+}
 const PROVENANCE_PRIORITY = {
   signed: 2,
   direct: 1,
@@ -378,6 +417,7 @@ export class PrivateMessenger {
     onError = defaultOnError,
     resolveInboundCoalescing,
     resolveInboundPriority,
+    resolveInboundSeedable,
     admitInboundPeer,
     _privateMessage = privateMessage,
     _privateChannel = privateChannel,
@@ -405,6 +445,9 @@ export class PrivateMessenger {
     }
     if (resolveInboundPriority != null && typeof resolveInboundPriority !== 'function') {
       throw new ValidationError('INVALID_RESOLVE_INBOUND_PRIORITY')
+    }
+    if (resolveInboundSeedable != null && typeof resolveInboundSeedable !== 'function') {
+      throw new ValidationError('INVALID_RESOLVE_INBOUND_SEEDABLE')
     }
     if (admitInboundPeer != null && typeof admitInboundPeer !== 'function') {
       throw new ValidationError('INVALID_ADMIT_INBOUND_PEER')
@@ -457,6 +500,7 @@ export class PrivateMessenger {
     this.onDebug = onDebug
     this.resolveInboundCoalescing = resolveInboundCoalescing
     this.resolveInboundPriority = resolveInboundPriority
+    this.resolveInboundSeedable = resolveInboundSeedable
     this.admitInboundPeer = admitInboundPeer
     this._privateMessage = _privateMessage.createPrivateMessageSession?.() ?? _privateMessage
     this._privateChannel = _privateChannel
@@ -2757,8 +2801,39 @@ export class PrivateMessenger {
     return seed => this.enqueueSeed(channelPubkey, seed)
   }
 
+  shouldSeedInbound (channelPubkey, seed) {
+    if (!seed) return false
+    if (seed.router && !privateChannel.isRouterSeedable(seed.router)) return false
+    if (seed.event) {
+      let payload = null
+      try { payload = privateMessage.parseRumorContent(seed.event) } catch {}
+      const code = isPlainObject(payload) && typeof payload.code === 'string' ? payload.code : ''
+      if (code && NON_SEEDABLE_PROTOCOL_CODES.has(code)) return false
+      if (this.resolveInboundSeedable) {
+        try {
+          const decision = this.resolveInboundSeedable({
+            event: seed.event,
+            outer: seed.outer,
+            router: seed.router,
+            channelPubkey,
+            code,
+            payload
+          })
+          if (decision === false) return false
+          if (decision !== true && decision != null) {
+            this.onError?.(new ValidationError('INVALID_RESOLVE_INBOUND_SEEDABLE_RESULT'))
+          }
+        } catch (error) {
+          this.onError?.(error)
+        }
+      }
+    }
+    return true
+  }
+
   async enqueueSeed (channelPubkey, seed) {
     if (!this.offlineRecoverySecondsFor(channelPubkey)) return
+    if (!this.shouldSeedInbound(channelPubkey, seed)) return
     if (this.seedStorage) {
       const receivedAt = nowSeconds()
       const rows = seed.recordType === NYM_CARRIER_SEED_RECORD_TYPE || seed.carriers?.length
@@ -2962,14 +3037,15 @@ export class PrivateMessenger {
   }
 
   // A cancellable iterator, including while next() is waiting on an empty queue.
-  messages () {
+  messages (options = {}) {
+    normalizeReservePriorities(options?.priorities)
     let cancelled = false
     const held = new Set()
     let tail = Promise.resolve()
     const next = async () => {
       while (true) {
         if (cancelled || this.closePromise) break
-        const delivery = await this.nextMessage()
+        const delivery = await this.nextMessage({ priorities: options?.priorities })
         if (delivery) {
           if (cancelled || this.closePromise) { await delivery.nack(); break }
           held.add(delivery)
@@ -2998,25 +3074,26 @@ export class PrivateMessenger {
     }
   }
 
-  nextMessage () {
-    const work = this.reserveMessage()
+  get supportsPriorityLanes () {
+    return true
+  }
+
+  nextMessage (options = {}) {
+    const priorities = normalizeReservePriorities(options?.priorities)
+    const work = this.reserveMessage({ priorities })
     this.deliveryReads.add(work)
     work.then(() => this.deliveryReads.delete(work), () => this.deliveryReads.delete(work))
     return work
   }
 
-  async reserveMessage () {
+  async reserveMessage ({ priorities = DEFAULT_RESERVE_PRIORITIES } = {}) {
     this.assertOpen()
     this.touchStorageActivity().catch(err => this.onError?.(err))
     await this.queueOperationTail
     const reservation = await this.queue.reserve({
       nackCoalescingIndex: COALESCING_INDEX,
       priorityIndex: DELIVERY_PRIORITY_INDEX,
-      priorities: [
-        DELIVERY_PRIORITY.normal,
-        DELIVERY_PRIORITY.lower,
-        DELIVERY_PRIORITY.lowest
-      ]
+      priorities
     })
     if (!reservation) return null
     if (this.closePromise) { await reservation.nack(); return null }
@@ -3067,8 +3144,11 @@ export class PrivateMessenger {
   async ask (options = {}) {
     const {
       channelPubkey = this.defaultChannelPubkey(), receiverPubkey, relays, relayToReceivers,
-      message, code, payload, error, content, idempotencyKey, deletionPubkey, useBulkPacing = false
+      message, code, payload, error, content, idempotencyKey, deletionPubkey, useBulkPacing = false,
+      seedable = true
     } = options
+    assertSeedableOption(seedable)
+    const effectiveSeedable = seedable && !NON_SEEDABLE_PROTOCOL_CODES.has(resolvedMessageCode(message, code))
     const capacityEgress = this.capacityEgressFor(options)
     const normalizedIdempotencyKey = normalizeIdempotencyKey(idempotencyKey) || undefined
     const channel = this.requireWritableChannel(channelPubkey, { capacityEgress })
@@ -3094,7 +3174,8 @@ export class PrivateMessenger {
         content,
         idempotencyKey: normalizedIdempotencyKey,
         useBulkPacing,
-        onPreparedSeed: this.outgoingSeedHandler(channelPubkey),
+        seedable: effectiveSeedable,
+        onPreparedSeed: effectiveSeedable ? this.outgoingSeedHandler(channelPubkey) : undefined,
         _getIykcProofs: this.contentKeyLookup()
       })
     } finally { releaseActivity() }
@@ -3103,8 +3184,11 @@ export class PrivateMessenger {
   async reply (options = {}) {
     const {
       channelPubkey = this.defaultChannelPubkey(), question, receiverPubkey, relays, relayToReceivers,
-      message, code, payload, error, content, idempotencyKey, deletionPubkey, expiresAt, useBulkPacing = false
+      message, code, payload, error, content, idempotencyKey, deletionPubkey, expiresAt, useBulkPacing = false,
+      seedable = true
     } = options
+    assertSeedableOption(seedable)
+    const effectiveSeedable = seedable && !NON_SEEDABLE_PROTOCOL_CODES.has(resolvedMessageCode(message, code))
     const capacityEgress = this.capacityEgressFor(options)
     const normalizedIdempotencyKey = normalizeIdempotencyKey(idempotencyKey) || undefined
     const channel = this.requireWritableChannel(channelPubkey, { capacityEgress })
@@ -3137,7 +3221,8 @@ export class PrivateMessenger {
         content,
         idempotencyKey: normalizedIdempotencyKey,
         useBulkPacing,
-        onPreparedSeed: this.outgoingSeedHandler(channelPubkey),
+        seedable: effectiveSeedable,
+        onPreparedSeed: effectiveSeedable ? this.outgoingSeedHandler(channelPubkey) : undefined,
         _getIykcProofs: this.contentKeyLookup()
       })
     } finally { releaseActivity() }
@@ -3146,8 +3231,11 @@ export class PrivateMessenger {
   async tell (options = {}) {
     const {
       channelPubkey = this.defaultChannelPubkey(), receiverPubkey, relays, relayToReceivers,
-      message, code, payload, error, content, idempotencyKey, deletionPubkey, useBulkPacing = false
+      message, code, payload, error, content, idempotencyKey, deletionPubkey, useBulkPacing = false,
+      seedable = true
     } = options
+    assertSeedableOption(seedable)
+    const effectiveSeedable = seedable && !NON_SEEDABLE_PROTOCOL_CODES.has(resolvedMessageCode(message, code))
     const capacityEgress = this.capacityEgressFor(options)
     const normalizedIdempotencyKey = normalizeIdempotencyKey(idempotencyKey) || undefined
     const channel = this.requireWritableChannel(channelPubkey, { capacityEgress })
@@ -3173,7 +3261,8 @@ export class PrivateMessenger {
         content,
         idempotencyKey: normalizedIdempotencyKey,
         useBulkPacing,
-        onPreparedSeed: this.outgoingSeedHandler(channelPubkey),
+        seedable: effectiveSeedable,
+        onPreparedSeed: effectiveSeedable ? this.outgoingSeedHandler(channelPubkey) : undefined,
         _getIykcProofs: this.contentKeyLookup()
       })
     } finally { releaseActivity() }
@@ -3183,8 +3272,11 @@ export class PrivateMessenger {
     const {
       channelPubkey = this.defaultChannelPubkey(), receiverPubkeys, relays, relayToReceivers,
       message, code, payload, error, content, idempotencyKey, deletionPubkey, createdAt, createdAtMs,
-      onPreparedSeed, preparedPublication, preparedPublications, useBulkPacing = false
+      onPreparedSeed, preparedPublication, preparedPublications, useBulkPacing = false,
+      seedable = true
     } = options
+    assertSeedableOption(seedable)
+    const effectiveSeedable = seedable && !NON_SEEDABLE_PROTOCOL_CODES.has(resolvedMessageCode(message, code))
     const capacityEgress = this.capacityEgressFor(options)
     const normalizedIdempotencyKey = normalizeIdempotencyKey(idempotencyKey) || undefined
     const channel = this.requireWritableChannel(channelPubkey, { capacityEgress })
@@ -3216,14 +3308,16 @@ export class PrivateMessenger {
         createdAt,
         createdAtMs,
         useBulkPacing,
-        onPreparedSeed: onPreparedSeed || this.outgoingSeedHandler(channelPubkey),
+        seedable: effectiveSeedable,
+        onPreparedSeed: effectiveSeedable ? (onPreparedSeed || this.outgoingSeedHandler(channelPubkey)) : undefined,
         preparedPublications: prepared.length ? prepared : undefined,
         _getIykcProofs: this.contentKeyLookup()
       })
     } finally { releaseActivity() }
   }
 
-  async broadcastRumor ({ channelPubkey = this.defaultChannelPubkey(), receiverPubkeys, relays, relayToReceivers, rumor, deletionPubkey, signal, attemptStartedAt, onPreparedSeed, preparedPublication, preparedPublications, onDebug, useBulkPacing = false, capacityEgress, [CAPACITY_EGRESS]: scopedCapacityEgress }) {
+  async broadcastRumor ({ channelPubkey = this.defaultChannelPubkey(), receiverPubkeys, relays, relayToReceivers, rumor, deletionPubkey, signal, attemptStartedAt, onPreparedSeed, preparedPublication, preparedPublications, onDebug, useBulkPacing = false, seedable = true, capacityEgress, [CAPACITY_EGRESS]: scopedCapacityEgress }) {
+    assertSeedableOption(seedable)
     const capacityEgressToken = this.capacityEgressFor({ capacityEgress: scopedCapacityEgress || capacityEgress })
     const channel = this.requireWritableChannel(channelPubkey, { capacityEgress: capacityEgressToken })
     const releaseActivity = this.decryptionScheduler.activity(channelPubkey)
@@ -3247,14 +3341,16 @@ export class PrivateMessenger {
         autoDeletionCapability: this.autoDeletionCapabilityFor(channel),
         rumor,
         useBulkPacing,
-        onPreparedSeed: onPreparedSeed || this.outgoingSeedHandler(channelPubkey),
+        seedable,
+        onPreparedSeed: seedable ? (onPreparedSeed || this.outgoingSeedHandler(channelPubkey)) : undefined,
         preparedPublications: prepared.length ? prepared : undefined,
         _getIykcProofs: this.contentKeyLookup()
       })
     } finally { releaseActivity() }
   }
 
-  async broadcastEvent ({ channelPubkey = this.defaultChannelPubkey(), receiverPubkeys, relays, relayToReceivers, event, deletionPubkey, signal, attemptStartedAt, onPreparedSeed, preparedPublication, preparedPublications, onDebug, useBulkPacing = false, capacityEgress, [CAPACITY_EGRESS]: scopedCapacityEgress }) {
+  async broadcastEvent ({ channelPubkey = this.defaultChannelPubkey(), receiverPubkeys, relays, relayToReceivers, event, deletionPubkey, signal, attemptStartedAt, onPreparedSeed, preparedPublication, preparedPublications, onDebug, useBulkPacing = false, seedable = true, capacityEgress, [CAPACITY_EGRESS]: scopedCapacityEgress }) {
+    assertSeedableOption(seedable)
     const capacityEgressToken = this.capacityEgressFor({ capacityEgress: scopedCapacityEgress || capacityEgress })
     const channel = this.requireWritableChannel(channelPubkey, { capacityEgress: capacityEgressToken })
     const releaseActivity = this.decryptionScheduler.activity(channelPubkey)
@@ -3278,7 +3374,8 @@ export class PrivateMessenger {
         autoDeletionCapability: this.autoDeletionCapabilityFor(channel),
         event,
         useBulkPacing,
-        onPreparedSeed: onPreparedSeed || this.outgoingSeedHandler(channelPubkey),
+        seedable,
+        onPreparedSeed: seedable ? (onPreparedSeed || this.outgoingSeedHandler(channelPubkey)) : undefined,
         preparedPublications: prepared.length ? prepared : undefined,
         _getIykcProofs: this.contentKeyLookup()
       })
@@ -3346,7 +3443,7 @@ export class PrivateMessenger {
       code: SEEDER_PRESENCE_CODE,
       payload: {},
       useBulkPacing: true,
-      onPreparedSeed: this.outgoingSeedHandler(channelPubkey),
+      seedable: false,
       _getIykcProofs: this.contentKeyLookup()
     })
   }
@@ -3654,7 +3751,8 @@ export class PrivateMessenger {
             until,
             ...(priority === 'normal' ? {} : { priority })
           },
-          useBulkPacing: priority !== 'normal'
+          useBulkPacing: priority !== 'normal',
+          seedable: false
         })
         await assertMessagePublished(ask, ask.question)
         asks.push(ask)

@@ -232,6 +232,7 @@ export function createEventReplyPacker ({
   recordsFromInput = eventRecordFromInput,
   sendEmptyReply = false,
   useBulkPacing = true,
+  seedable = true,
   idempotencyKey
 }) {
   if (!messenger?.reply) throw new ValidationError('MESSENGER_REQUIRED')
@@ -239,6 +240,7 @@ export function createEventReplyPacker ({
   if (!receiverPubkey) throw new ValidationError('RECEIVER_PUBKEY_REQUIRED')
   if (!Number.isSafeInteger(eventsPerChunk) || eventsPerChunk < 1) throw new ValidationError('INVALID_EVENTS_PER_CHUNK')
   if (!Number.isSafeInteger(bytesPerChunk) || bytesPerChunk < 1) throw new ValidationError('INVALID_BYTES_PER_CHUNK')
+  if (typeof seedable !== 'boolean') throw new ValidationError('INVALID_SEEDABLE')
   const idempotencyKeyBase = normalizeIdempotencyKeyBase(idempotencyKey)
 
   let chunk = ''
@@ -259,6 +261,7 @@ export function createEventReplyPacker ({
         ? { idempotencyKey: chunkIdempotencyKey(idempotencyKeyBase, index) }
         : {}),
       useBulkPacing,
+      ...(seedable ? {} : { seedable: false }),
       payload: {
         ...payload,
         index,
@@ -321,6 +324,7 @@ export function createMissingMessageReplyPacker ({
   bytesPerChunk = DEFAULT_REPLY_BYTES_PER_CHUNK,
   sendEmptyReply = false,
   useBulkPacing,
+  seedable = false,
   idempotencyKey
 }) {
   if (!messenger?.reply) throw new ValidationError('MESSENGER_REQUIRED')
@@ -330,6 +334,7 @@ export function createMissingMessageReplyPacker ({
   if (!Number.isSafeInteger(bytesPerChunk) || bytesPerChunk < 1) throw new ValidationError('INVALID_BYTES_PER_CHUNK')
   if (!RECOVERY_PRIORITIES.has(priority)) throw new ValidationError('INVALID_RECOVERY_PRIORITY')
   if (useBulkPacing !== undefined && typeof useBulkPacing !== 'boolean') throw new ValidationError('INVALID_USE_BULK_PACING')
+  if (typeof seedable !== 'boolean') throw new ValidationError('INVALID_SEEDABLE')
   idempotencyKey ||= `${MISSING_MESSAGES_REPLY_CODE}:${question.id}`
 
   const range = backfillRequestRange(question, since, until)
@@ -348,6 +353,7 @@ export function createMissingMessageReplyPacker ({
     bytesPerChunk,
     sendEmptyReply,
     useBulkPacing: useBulkPacing ?? priority !== 'normal',
+    seedable,
     idempotencyKey,
     recordsFromInput: seed => compactRecordsFromSeed(seed, { receiverPubkey, since: range.since, until: range.until })
   })
