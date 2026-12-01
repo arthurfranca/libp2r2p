@@ -20,6 +20,8 @@ const SEND_TIMEOUT_MS = 30000
 const LIVE_OVERLAP_SECONDS = 600
 const LIVE_PROGRESS_INTERVAL_MS = 60000
 const DEFAULT_MAX_RATE_LIMIT_RETRY_WAIT_MS = 1500
+const RECONNECT_GAP_PAGE_LIMIT = 100
+const RECONNECT_GAP_MAX_LEAF_LIMIT = 512
 
 // Returns a function that should be called for each received event (valid or invalid).
 // Calls onSatisfied() and stops counting once the filter is fully satisfied per relay:
@@ -840,7 +842,7 @@ export class RelayPool {
     _admissions,
     maxBufferedLiveEvents = 1000,
     maxBufferedLiveBytes = 8 * 1024 * 1024,
-    timeoutForReconnectGap = 5000,
+    timeoutForReconnectGap = 20000,
     timeoutAfterFirstReconnectGapEose = 500,
     _gapEventsGenerator = (...args) => this.getEventsGenerator(...args)
   } = {}, { ready, readyRelays }) {
@@ -869,10 +871,11 @@ export class RelayPool {
     // Stop recovery input on teardown, preserving its accepted history for a drain.
     const gapAc = new AbortController()
 
-    // Strip time-range fields — we manage them internally
+    // Strip time-range and pagination fields — we manage them internally
     const baseFilter = { ...filter }
     delete baseFilter.since
     delete baseFilter.until
+    delete baseFilter.limit
 
     // Preserve until for forwarding to the live sub filter and the teardown timer
     const filterUntil = filter.until > 0 ? filter.until : null
@@ -1091,35 +1094,89 @@ export class RelayPool {
 
     // Runs a reconnect gap fill for a single relay and returns a promise that resolves
     // when it completes. now is shared with the live sub so both use the same boundary.
+    // Pages with a bounded limit and bisects saturated intervals so relay hard-coded
+    // limits (e.g. 200 events) cannot silently truncate long reconnect gaps.
     const runReconnectGapFill = (url, gapSince, now, slots, attempt) => {
+      const gapStart = overlappingSince(gapSince)
       const gapUntil = filterUntil !== null ? Math.min(now, filterUntil) : now
-      const gapFilter = { ...baseFilter, since: overlappingSince(gapSince), until: gapUntil }
-      const gapGen = _gapEventsGenerator(gapFilter, [url], {
-        _admissions: new Map([[url, Promise.resolve(slots)]]),
-        queueTimeout,
-        timeout: timeoutForReconnectGap,
-        timeoutAfterFirstEose: timeoutAfterFirstReconnectGapEose,
-        rateLimitRetries: 0,
-        signal,
-        _stopSignal: AbortSignal.any([gapAc.signal, attempt.stop.signal])
-      })
+      const stopSignal = AbortSignal.any([gapAc.signal, attempt.stop.signal])
+      const pageSlots = { ...slots, history: { release () {} } }
+      const intervals = gapStart <= gapUntil
+        ? [{ since: gapStart, until: gapUntil, limit: RECONNECT_GAP_PAGE_LIMIT }]
+        : []
+      const emitPage = events => {
+        events.sort((a, b) => (a.created_at - b.created_at) || String(a.id || '').localeCompare(String(b.id || '')))
+        for (const event of events) {
+          observeEvent(event, url)
+          pushEvent(event, url, true)
+        }
+      }
       return (async () => {
-        let completed = false
+        let completed = intervals.length === 0
         let error
-        for await (const item of gapGen) {
-          if (item?.type === 'event') {
-            observeEvent(item.event, url)
-            pushEvent(item.event, url, true)
-          } else if (item?.type === 'error') {
-            if (!error || !isRetryableReadFailure(item.error)) error = item.error
-            if (!isDone) enqueue(item)
-          } else if (item?.type === 'eose') {
-            completed = item.relays?.length === 1 && ['eose', 'satisfied'].includes(item.relays[0].status)
-            if (!completed && !error) {
-              error = item.relays?.[0]?.error || categorizeRelayError(new Error('RELAY_RECONNECT_GAP_INCOMPLETE'), 'timeout')
-              if (!isDone) enqueue({ type: 'error', relay: url, error })
+        while (intervals.length) {
+          if (stopSignal.aborted) { completed = false; break }
+          const interval = intervals.pop()
+          const gapFilter = {
+            ...baseFilter,
+            since: interval.since,
+            until: interval.until,
+            limit: interval.limit
+          }
+          const gapGen = _gapEventsGenerator(gapFilter, [url], {
+            _admissions: new Map([[url, Promise.resolve(pageSlots)]]),
+            queueTimeout,
+            timeout: timeoutForReconnectGap,
+            timeoutAfterFirstEose: timeoutAfterFirstReconnectGapEose,
+            rateLimitRetries: 0,
+            signal,
+            _stopSignal: stopSignal
+          })
+          const pageEvents = []
+          let pageStatus = null
+          let pageError
+          for await (const item of gapGen) {
+            if (item?.type === 'event') {
+              pageEvents.push(item.event)
+            } else if (item?.type === 'error') {
+              if (!pageError || !isRetryableReadFailure(item.error)) pageError = item.error
+              if (!isDone) enqueue(item)
+            } else if (item?.type === 'eose') {
+              const entry = item.relays?.length === 1 ? item.relays[0] : null
+              pageStatus = entry?.status || null
+              if (!['eose', 'satisfied'].includes(pageStatus) && !pageError) {
+                pageError = entry?.error || categorizeRelayError(new Error('RELAY_RECONNECT_GAP_INCOMPLETE'), 'timeout')
+                if (!isDone) enqueue({ type: 'error', relay: url, error: pageError })
+              }
             }
           }
+          if (pageError || !['eose', 'satisfied'].includes(pageStatus)) {
+            emitPage(pageEvents)
+            error = pageError
+            completed = false
+            break
+          }
+          const saturated = pageStatus === 'satisfied' || pageEvents.length >= interval.limit
+          if (saturated) {
+            if (interval.since < interval.until) {
+              const middle = Math.floor(interval.since + (interval.until - interval.since) / 2)
+              intervals.push(
+                { since: middle + 1, until: interval.until, limit: RECONNECT_GAP_PAGE_LIMIT },
+                { since: interval.since, until: middle, limit: RECONNECT_GAP_PAGE_LIMIT }
+              )
+              continue
+            }
+            if (interval.limit < RECONNECT_GAP_MAX_LEAF_LIMIT) {
+              intervals.push({
+                since: interval.since,
+                until: interval.until,
+                limit: Math.min(RECONNECT_GAP_MAX_LEAF_LIMIT, interval.limit * 2)
+              })
+              continue
+            }
+          }
+          emitPage(pageEvents)
+          completed = true
         }
         if (!completed && !error && !attempt.stop.signal.aborted && !isDone) {
           error = new Error('RELAY_RECONNECT_GAP_INCOMPLETE')

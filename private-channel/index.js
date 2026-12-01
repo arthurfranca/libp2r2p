@@ -1338,11 +1338,11 @@ export async function fetch ({ signal, receiverSigner, iykcSigner, privateChanne
   if (until != null) filter.until = until
   if (limit != null) filter.limit = limit
 
-  const timeoutMs = 5000
+  const timeoutMs = 30000
   const startedAt = performance.now()
   const { result, errors = [], relays: report = [] } = await _getEvents(filter, relays, {
     timeout: timeoutMs,
-    timeoutAfterFirstEose: null,
+    timeoutAfterFirstEose: 20000,
     ...(signal ? { signal } : {})
   })
   const elapsedMs = Math.round(performance.now() - startedAt)
@@ -1395,8 +1395,8 @@ export function subscribe ({ receiverSigner, iykcSigner, privateChannelSigner = 
     })
     : _eventsFeedGenerator(filter, relays, {
       signal: controller.signal,
-      timeout: 5000,
-      timeoutAfterFirstEose: null
+      timeout: 30000,
+      timeoutAfterFirstEose: 20000
     })
 
   async function consumeEvents () {

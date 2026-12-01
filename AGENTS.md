@@ -540,6 +540,12 @@ NIP-46 against the real pool with controlled transport and injected controls.
 - A failed gap retains its original baseline. Transient gaps retry; definitive
   gaps release the route while preserving accepted history/buffered live. No
   progress may certify that disconnected interval. Keep overflow/drain contracts.
+- Reconnect gap fills in `RelayPool.#getLiveEventsGenerator` strip caller `limit`
+  (including `limit: 0`) from `baseFilter`, page with a bounded 100-event limit
+  and bisect saturated intervals chronologically (expanding 1-second leaves up to
+  512) while holding the single history lease across pages. Private-channel
+  single-relay history reads and reconnect gaps default to a 20 s timeout;
+  multi-relay `fetch()`/`subscribe()` use 30 s outer / 20 s post-first-EOSE.
 - Timeouts retain native messages and category `timeout`. Internal connectivity
   hooks belong to controlled tests; ordinary relay failures keep original errors.
 

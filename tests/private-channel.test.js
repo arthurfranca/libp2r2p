@@ -865,7 +865,7 @@ test('fetch uses complete RelayPool reads for private-channel recovery', async (
 
   assert.deepEqual(events, [])
   assert.deepEqual(call.relays, ['wss://relay.example'])
-  assert.deepEqual(call.options, { timeout: 5000, timeoutAfterFirstEose: null })
+  assert.deepEqual(call.options, { timeout: 30000, timeoutAfterFirstEose: 20000 })
   assert.deepEqual(call.filter.kinds, [PRIVATE_BROADCAST_KIND])
 })
 
@@ -2563,7 +2563,7 @@ test('incomplete fetch diagnoses status-only failures without inventing native c
         assert.deepEqual(error.errors, [])
         assert.match(error.message, new RegExp(`wss://failed.test \\[${status}\\]`))
         assert.equal(error.relays[0].status, 'eose')
-        assert.deepEqual(error.request, { relays: ['wss://healthy.test', 'wss://failed.test'], channelPubkeys: ['channel'], receiverPubkey: 'receiver', since: 10, until: 20, limit: undefined, timeoutMs: 5000 })
+        assert.deepEqual(error.request, { relays: ['wss://healthy.test', 'wss://failed.test'], channelPubkeys: ['channel'], receiverPubkey: 'receiver', since: 10, until: 20, limit: undefined, timeoutMs: 30000 })
         assert.equal(error.receivedEventCount, 0)
         assert.ok(error.elapsedMs >= 0)
         return true
