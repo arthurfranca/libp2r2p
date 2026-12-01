@@ -4,6 +4,7 @@ import { relayPool as defaultRelayPool } from '../../relay/index.js'
 import {
   DEFAULT_TIMEOUT,
   DEFAULT_TIMEOUT_AFTER_FIRST_EOSE,
+  DEFAULT_TIMEOUT_FOR_RECONNECT_GAP,
   NIP46_KIND,
   RELAY_SWITCH_WAIT_TIMEOUT
 } from '../constants/index.js'
@@ -76,7 +77,8 @@ export class Nip46Client {
     }, parsed.relays, {
       signal: controller.signal,
       timeout: options.timeout ?? DEFAULT_TIMEOUT,
-      timeoutAfterFirstEose: options.timeoutAfterFirstEose ?? DEFAULT_TIMEOUT_AFTER_FIRST_EOSE
+      timeoutAfterFirstEose: options.timeoutAfterFirstEose ?? DEFAULT_TIMEOUT_AFTER_FIRST_EOSE,
+      timeoutForReconnectGap: DEFAULT_TIMEOUT_FOR_RECONNECT_GAP
     })
     const found = Promise.withResolvers()
     const consume = (async () => {

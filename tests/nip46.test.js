@@ -751,3 +751,29 @@ test('generic client removes pending requests after timeout and abort', async ()
   await assert.rejects(pending, /Aborted/)
   await client.close()
 })
+
+test('NIP-46 live streams pass a 5s timeoutForReconnectGap override', async () => {
+  const relayPool = new FakeRelayPool()
+  const clientSecretKey = generateSecretKey()
+  const remoteSignerPubkey = getPublicKey(generateSecretKey())
+  const client = new Nip46Client(clientSecretKey, pointer(remoteSignerPubkey), {
+    relayPool,
+    timeout: 20
+  })
+
+  await assert.rejects(client.sendRequest('ping', []), /NIP46_REQUEST_TIMEOUT/)
+  assert.equal(relayPool.streams.length, 1)
+  assert.equal(relayPool.streams[0].options.timeoutForReconnectGap, 5000)
+  await client.close()
+
+  const uriPool = new FakeRelayPool()
+  const uriSecret = generateSecretKey()
+  const uriPubkey = getPublicKey(uriSecret)
+  const uri = `nostrconnect://${uriPubkey}?relay=wss://relay.one&secret=sec123`
+  await assert.rejects(
+    Nip46Client.fromURI(uriSecret, uri, { relayPool: uriPool, timeout: 10 }),
+    /NIP46_CONNECTION_TIMEOUT/
+  )
+  assert.equal(uriPool.streams.length, 1)
+  assert.equal(uriPool.streams[0].options.timeoutForReconnectGap, 5000)
+})

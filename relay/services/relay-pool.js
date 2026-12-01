@@ -812,7 +812,12 @@ export class RelayPool {
   // while `readyRelays` follows relays that are currently past their own EOSE.
   getLiveEventsGenerator (filter, relays, options = {}) {
     assertBufferOptions(options)
-    assertReadOptions(filter, { timeout: options.timeout === undefined ? 5000 : options.timeout, timeoutAfterFirstEose: options.timeoutAfterFirstEose === undefined ? 500 : options.timeoutAfterFirstEose, queueTimeout: options.queueTimeout === undefined ? 30000 : options.queueTimeout })
+    assertReadOptions(filter, {
+      timeout: options.timeout === undefined ? 5000 : options.timeout,
+      timeoutAfterFirstEose: options.timeoutAfterFirstEose === undefined ? 500 : options.timeoutAfterFirstEose,
+      queueTimeout: options.queueTimeout === undefined ? 30000 : options.queueTimeout,
+      timeoutForReconnectGap: options.timeoutForReconnectGap === undefined ? 20000 : options.timeoutForReconnectGap
+    })
     const ready = Promise.withResolvers()
     const readyRelays = new Set()
     const stream = drainableStream(options => this.#getLiveEventsGenerator(filter, relays, options, { ready, readyRelays }), options)
@@ -1359,7 +1364,12 @@ export class RelayPool {
   getEventsFeedGenerator (filter, relays, options = {}) {
     if (options.snapshot !== undefined && typeof options.snapshot !== 'boolean') throw new ValidationError('INVALID_RELAY_SNAPSHOT')
     assertBufferOptions(options)
-    assertReadOptions(filter, { timeout: options.timeout === undefined ? 5000 : options.timeout, timeoutAfterFirstEose: options.timeoutAfterFirstEose === undefined ? 500 : options.timeoutAfterFirstEose, queueTimeout: options.queueTimeout === undefined ? 30000 : options.queueTimeout })
+    assertReadOptions(filter, {
+      timeout: options.timeout === undefined ? 5000 : options.timeout,
+      timeoutAfterFirstEose: options.timeoutAfterFirstEose === undefined ? 500 : options.timeoutAfterFirstEose,
+      queueTimeout: options.queueTimeout === undefined ? 30000 : options.queueTimeout,
+      timeoutForReconnectGap: options.timeoutForReconnectGap === undefined ? 20000 : options.timeoutForReconnectGap
+    })
     return drainableStream(options => this.#getEventsFeedGenerator(filter, relays, options), options)
   }
 
@@ -1371,6 +1381,7 @@ export class RelayPool {
     timeout = 5000,
     timeoutAfterFirstEose = 500,
     queueTimeout = 30000,
+    timeoutForReconnectGap,
     maxBufferedLiveEvents = 1000,
     maxBufferedLiveBytes = 8 * 1024 * 1024,
     _liveGenerator = (...args) => this.getLiveEventsGenerator(...args),
@@ -1378,6 +1389,7 @@ export class RelayPool {
   } = {}) {
     if (signal.aborted || _stopSignal.aborted) return
     const options = { timeout, timeoutAfterFirstEose, queueTimeout, signal, _stopSignal }
+    const reconnectGapOption = timeoutForReconnectGap === undefined ? {} : { timeoutForReconnectGap }
     if (!live) {
       const bounds = { since: filter.since ?? 0, until: Math.min(filter.until ?? Infinity, Math.floor(Date.now() / 1000)) }
       for await (const item of _eventsGenerator(snapshot ? { ...filter, ...bounds } : filter, relays, {
@@ -1392,7 +1404,7 @@ export class RelayPool {
 
     // limit:0 is a live-only stream and reports that stream's initial window.
     if (filter.limit === 0) {
-      yield * _liveGenerator(filter, relays, { ...options, maxBufferedLiveEvents, maxBufferedLiveBytes })
+      yield * _liveGenerator(filter, relays, { ...options, ...reconnectGapOption, maxBufferedLiveEvents, maxBufferedLiveBytes })
       return
     }
 
@@ -1424,7 +1436,7 @@ export class RelayPool {
     }
     const liveFilter = { ...filter }
     if (snapshot) delete liveFilter.until
-    const liveGen = _liveGenerator(liveFilter, urls, readOptions)
+    const liveGen = _liveGenerator(liveFilter, urls, { ...readOptions, ...reconnectGapOption })
     const liveBuffer = []
     const encoder = new TextEncoder()
     let bufferedBytes = 0

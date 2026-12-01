@@ -1,7 +1,7 @@
 import { ValidationError } from '../../error/index.js'
 import { getPublicKey } from '../../key/index.js'
 import { relayPool as defaultRelayPool } from '../../relay/index.js'
-import { DEFAULT_TIMEOUT, DEFAULT_TIMEOUT_AFTER_FIRST_EOSE } from '../constants/index.js'
+import { DEFAULT_TIMEOUT, DEFAULT_TIMEOUT_AFTER_FIRST_EOSE, DEFAULT_TIMEOUT_FOR_RECONNECT_GAP } from '../constants/index.js'
 import { createNip46Event, requestError } from '../helpers/frame.js'
 
 const RETIRE_CONTEXT_AFTER_MS = 5000
@@ -96,7 +96,8 @@ export class Nip46Transport {
     const stream = this.#relayPool.getLiveEventsGenerator(filter, relays, {
       signal: controller.signal,
       timeout: this.#operationTimeout,
-      timeoutAfterFirstEose: this.#timeoutAfterFirstEose
+      timeoutAfterFirstEose: this.#timeoutAfterFirstEose,
+      timeoutForReconnectGap: DEFAULT_TIMEOUT_FOR_RECONNECT_GAP
     })
     const context = { controller, stream, relays: [...relays], consume: null }
     this.#contexts.add(context)

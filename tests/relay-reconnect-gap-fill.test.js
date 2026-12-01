@@ -180,3 +180,46 @@ test('reconnect gap fill expands single-second leaf limit up to 512 without loop
   assert.equal(receivedIds.length, 151)
   assert.ok(f.gaps().some(sub => sub.filter.since === burstSec && sub.filter.until === burstSec && sub.filter.limit === 200))
 })
+
+test('getEventsFeedGenerator validates and forwards timeoutForReconnectGap to live generator', async () => {
+  const pool = new RelayPool()
+  assert.throws(
+    () => pool.getEventsFeedGenerator({}, ['wss://relay.example'], { timeoutForReconnectGap: -1 }),
+    err => err.name === 'ValidationError' && err.code === 'INVALID_RELAY_TIMEOUT'
+  )
+  assert.throws(
+    () => pool.getLiveEventsGenerator({}, ['wss://relay.example'], { timeoutForReconnectGap: 'bad' }),
+    err => err.name === 'ValidationError' && err.code === 'INVALID_RELAY_TIMEOUT'
+  )
+
+  const liveCalls = []
+  const fakeLive = (_filter, _relays, options) => {
+    liveCalls.push(options)
+    return (async function * () {
+      yield { type: 'eose', relays: [] }
+    })()
+  }
+  const fakeEvents = () => (async function * () {
+    yield { type: 'eose', relays: [] }
+  })()
+
+  const seen = []
+  for await (const item of pool.getEventsFeedGenerator({ kinds: [1], limit: 0 }, ['wss://relay.example'], {
+    timeoutForReconnectGap: 5000,
+    _liveGenerator: fakeLive
+  })) {
+    seen.push(item)
+  }
+  for await (const item of pool.getEventsFeedGenerator({ kinds: [1] }, ['wss://relay.example'], {
+    timeoutForReconnectGap: 7500,
+    _liveGenerator: fakeLive,
+    _eventsGenerator: fakeEvents
+  })) {
+    seen.push(item)
+  }
+
+  assert.ok(seen.length >= 2)
+  assert.equal(liveCalls.length, 2)
+  assert.equal(liveCalls[0].timeoutForReconnectGap, 5000)
+  assert.equal(liveCalls[1].timeoutForReconnectGap, 7500)
+})

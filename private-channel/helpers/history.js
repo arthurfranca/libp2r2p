@@ -7,7 +7,7 @@ import { incompleteFetchError } from './fetch-error.js'
 const PAGE_SIZE = 16
 const MAX_PAGE_SIZE = 256
 const MAX_PAGE_BYTES = 4 * 1024 * 1024
-const TIMEOUT_MS = 20000
+const TIMEOUT_MS = 10000
 const relayGates = new Map()
 const encoder = new TextEncoder()
 const pageLimitError = () => Object.assign(new Error('PRIVATE_CHANNEL_HISTORY_PAGE_LIMIT'), { code: 'PRIVATE_CHANNEL_HISTORY_PAGE_LIMIT' })
