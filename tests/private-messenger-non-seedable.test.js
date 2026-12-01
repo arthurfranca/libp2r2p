@@ -267,3 +267,159 @@ test('nextMessage({ priorities }) supports concurrent independent priority lanes
     await messenger.close()
   }
 })
+
+test('private-channel publish ignores recoveryRelays when seedable is false', async () => {
+  const alice = makeSigner()
+  const bob = makeSigner()
+  const channel = makeSigner()
+  const bobPubkey = await bob.getPublicKey()
+
+  const publishedTo = []
+  const fakePublish = async (_event, relays) => {
+    publishedTo.push([...relays])
+    return { success: true, reports: relays.map(relay => ({ relay, success: true })) }
+  }
+
+  await privateChannel.publish({
+    senderSigner: alice,
+    privateChannelSigner: channel,
+    receivers: [bobPubkey],
+    seedable: false,
+    relays: ['wss://primary.example'],
+    recoveryRelays: ['wss://mirror.example'],
+    temporaryStorageArea: createMemoryStorage(),
+    _getIykcProofs: async () => new Map(),
+    _publish: fakePublish,
+    event: { kind: privateMessage.TELL_KIND, created_at: 1000, tags: [['h', 'ephemeral_code']], content: '{}' }
+  })
+  assert.deepEqual(publishedTo, [['wss://primary.example']])
+
+  publishedTo.length = 0
+  await privateChannel.publish({
+    senderSigner: alice,
+    privateChannelSigner: channel,
+    receivers: [bobPubkey],
+    seedable: true,
+    relays: ['wss://primary.example'],
+    recoveryRelays: ['wss://mirror.example'],
+    temporaryStorageArea: createMemoryStorage(),
+    _getIykcProofs: async () => new Map(),
+    _publish: fakePublish,
+    event: { kind: privateMessage.TELL_KIND, created_at: 1001, tags: [['h', 'normal_code']], content: '{}' }
+  })
+  assert.deepEqual(publishedTo, [['wss://primary.example', 'wss://mirror.example']])
+})
+
+test('private-messenger skips recoveryMirrorRelays on explicit-relay channels and on seedable:false sends', async () => {
+  const user = makeSigner()
+  const peer = makeSigner()
+  const seeder = makeSigner()
+  const explicitChannel = makeSigner()
+  const nip65Channel = makeSigner()
+  const userPubkey = await user.getPublicKey()
+  const peerPubkey = await peer.getPublicKey()
+  const seederPubkey = await seeder.getPublicKey()
+  const explicitPubkey = await explicitChannel.getPublicKey()
+  const nip65Pubkey = await nip65Channel.getPublicKey()
+
+  const relayLookups = []
+  const publishedCalls = []
+  const makeReport = () => ({ delivery: { reports: [{ success: true }] } })
+
+  const messenger = await new PrivateMessenger({
+    _indexedDB: new IDBFactory(),
+    useContentKeys: false,
+    fallbackRelays: [],
+    _getRelaysByPubkey: async pubkeys => {
+      relayLookups.push([...pubkeys])
+      return {
+        [userPubkey]: { read: ['wss://user.example'], write: ['wss://user.example'] },
+        [peerPubkey]: { read: ['wss://peer.example'], write: ['wss://peer.example'] },
+        [seederPubkey]: { read: ['wss://seeder-mirror.example'], write: ['wss://seeder-mirror.example'] }
+      }
+    },
+    _privateChannel: {
+      ...privateChannel,
+      fetch: async () => [],
+      fetchHistory: async () => ({ events: [], complete: true })
+    },
+    _privateMessage: {
+      watch: async () => () => {},
+      unwatch: () => {},
+      yell: async options => { publishedCalls.push({ op: 'yell', options }); return { yell: { id: 'y1', kind: privateMessage.TELL_KIND }, ...makeReport() } },
+      ask: async options => { publishedCalls.push({ op: 'ask', options }); return { question: { id: 'a1', kind: privateMessage.ASK_KIND, pubkey: userPubkey, created_at: 1000, tags: [], content: '' }, ...makeReport() } },
+      broadcastRumor: async options => { publishedCalls.push({ op: 'broadcastRumor', options }); return { rumor: { id: 'b1', kind: 1 }, ...makeReport() } }
+    }
+  }).init({
+    userSigner: user,
+    channels: [
+      { signer: explicitChannel, relays: ['wss://channel-only.example'], mode: 'seeder', seeders: [seederPubkey] },
+      { signer: nip65Channel, mode: 'seeder', seeders: [seederPubkey] }
+    ]
+  })
+
+  try {
+    relayLookups.length = 0
+    publishedCalls.length = 0
+
+    // Explicit-relay channel never mirrors to seeder NIP-65 relays even when seedable:true.
+    await messenger.broadcastRumor({
+      channelPubkey: explicitPubkey,
+      receiverPubkeys: [peerPubkey],
+      rumor: { kind: 1, content: 'explicit-seedable', tags: [] }
+    })
+    const explicitBroadcasts = publishedCalls.filter(call => call.op === 'broadcastRumor')
+    assert.equal(explicitBroadcasts.length, 1)
+    assert.deepEqual(explicitBroadcasts[0].options.relays, ['wss://channel-only.example'])
+    assert.deepEqual(explicitBroadcasts[0].options.recoveryRelays, [])
+    // Any background seederPresence on explicit-relay channel must also have no recoveryRelays.
+    for (const call of publishedCalls) {
+      assert.deepEqual(call.options.recoveryRelays, [], `unexpected recoveryRelays for ${call.op}`)
+    }
+
+    // NIP-65 channel skips recoveryMirrorRelays when seedable:false (including seederPresence).
+    relayLookups.length = 0
+    publishedCalls.length = 0
+    await messenger.ask({
+      channelPubkey: nip65Pubkey,
+      receiverPubkey: peerPubkey,
+      code: 'ephemeral_ask',
+      seedable: false,
+      payload: {}
+    })
+    await messenger.yell({
+      channelPubkey: nip65Pubkey,
+      receiverPubkeys: [peerPubkey],
+      code: 'ephemeral_yell',
+      seedable: false,
+      payload: {}
+    })
+    await messenger.publishSeederPresence(nip65Pubkey)
+
+    const ephemeralCalls = publishedCalls.filter(call =>
+      ['ephemeral_ask', 'ephemeral_yell', SEEDER_PRESENCE_CODE].includes(call.options.code)
+    )
+    assert.ok(ephemeralCalls.length >= 3)
+    for (const call of ephemeralCalls) {
+      assert.deepEqual(call.options.recoveryRelays, [], `expected no recoveryRelays for ${call.options.code}`)
+    }
+    // Neither ephemeral_ask nor ephemeral_yell triggered a seeder lookup before publishSeederPresence.
+    assert.equal(
+      relayLookups.some(list => list.length === 1 && list[0] === seederPubkey),
+      false
+    )
+
+    // NIP-65 channel still mirrors seedable:true sends to seeder NIP-65 read relays.
+    publishedCalls.length = 0
+    await messenger.broadcastRumor({
+      channelPubkey: nip65Pubkey,
+      receiverPubkeys: [peerPubkey],
+      rumor: { kind: 1, content: 'nip65-seedable', tags: [] }
+    })
+    const nip65Broadcasts = publishedCalls.filter(call => call.op === 'broadcastRumor')
+    assert.equal(nip65Broadcasts.length, 1)
+    assert.deepEqual(nip65Broadcasts[0].options.recoveryRelays, ['wss://seeder-mirror.example'])
+  } finally {
+    await messenger.close()
+  }
+})

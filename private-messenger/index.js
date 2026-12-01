@@ -1118,6 +1118,8 @@ export class PrivateMessenger {
   }
 
   async recoveryMirrorRelays (channelPubkey) {
+    const channel = this.channels.get(channelPubkey)
+    if (!channel?.usesNip65WatchRelays) return []
     if (!this.offlineRecoverySecondsFor(channelPubkey)) return []
     const seeders = this.recoverySeeders(channelPubkey)
     if (!seeders.length) return []
@@ -1134,13 +1136,13 @@ export class PrivateMessenger {
     return uniq([...primary, ...this.fallbackRelays].map(normalizeRelayUrl))
   }
 
-  async resolveSendRouting ({ channel, receiverPubkeys, relays, relayToReceivers, signal, attemptStartedAt, onDebug, capacityEgress }) {
+  async resolveSendRouting ({ channel, receiverPubkeys, relays, relayToReceivers, signal, attemptStartedAt, onDebug, capacityEgress, seedable = true }) {
     this.capacityEgressFor({ capacityEgress })
     const allowCapacity = Boolean(capacityEgress)
     if (this.sendingPaused()) throw this.pausedError()
     if (this.pauseReasons.has('capacity') && !allowCapacity) throw capacityPausedError()
     if (attemptStartedAt !== undefined && (!Number.isFinite(attemptStartedAt) || attemptStartedAt < 0)) throw new ValidationError('INVALID_ATTEMPT_STARTED_AT')
-    const recoveryRelays = await this.recoveryMirrorRelays(channel.pubkey)
+    const recoveryRelays = seedable ? await this.recoveryMirrorRelays(channel.pubkey) : []
     const fixed = relayToReceivers ? null : relays?.length ? uniq(relays) : channel.sendRelays.length ? channel.sendRelays : channel.relays.length ? channel.relays : null
     const recipients = uniq(receiverPubkeys?.length ? receiverPubkeys : relayMapReceivers(relayToReceivers))
     const relaysByPubkey = fixed || relayToReceivers ? undefined : await this._getRelaysByPubkey(recipients)
@@ -3154,7 +3156,7 @@ export class PrivateMessenger {
     const channel = this.requireWritableChannel(channelPubkey, { capacityEgress })
     const releaseActivity = this.decryptionScheduler.activity(channelPubkey)
     try {
-      const routing = await this.resolveSendRouting({ channel, receiverPubkeys: [receiverPubkey], relays, relayToReceivers, capacityEgress })
+      const routing = await this.resolveSendRouting({ channel, receiverPubkeys: [receiverPubkey], relays, relayToReceivers, capacityEgress, seedable: effectiveSeedable })
       this.debugSend('ask', channelPubkey, { code, receiverPubkey })
       return await this._privateMessage.ask({
         senderSigner: this.userSigner,
@@ -3200,7 +3202,7 @@ export class PrivateMessenger {
         this._now()
       )
       const resolvedReceiverPubkey = receiverPubkey || question?.pubkey || ''
-      const routing = await this.resolveSendRouting({ channel, receiverPubkeys: [resolvedReceiverPubkey], relays, relayToReceivers, capacityEgress })
+      const routing = await this.resolveSendRouting({ channel, receiverPubkeys: [resolvedReceiverPubkey], relays, relayToReceivers, capacityEgress, seedable: effectiveSeedable })
       this.debugSend('reply', channelPubkey, { code, receiverPubkey: receiverPubkey || question?.pubkey || '' })
       return await this._privateMessage.reply({
         senderSigner: this.userSigner,
@@ -3241,7 +3243,7 @@ export class PrivateMessenger {
     const channel = this.requireWritableChannel(channelPubkey, { capacityEgress })
     const releaseActivity = this.decryptionScheduler.activity(channelPubkey)
     try {
-      const routing = await this.resolveSendRouting({ channel, receiverPubkeys: [receiverPubkey], relays, relayToReceivers, capacityEgress })
+      const routing = await this.resolveSendRouting({ channel, receiverPubkeys: [receiverPubkey], relays, relayToReceivers, capacityEgress, seedable: effectiveSeedable })
       this.debugSend('tell', channelPubkey, { code, receiverPubkey })
       return await this._privateMessage.tell({
         senderSigner: this.userSigner,
@@ -3286,7 +3288,7 @@ export class PrivateMessenger {
       const receivers = uniq(receiverPubkeys?.length
         ? receiverPubkeys
         : prepared.flatMap(publication => publication.receiverPubkeys || []))
-      const routing = await this.resolveSendRouting({ channel, receiverPubkeys: receivers, relays, relayToReceivers, capacityEgress })
+      const routing = await this.resolveSendRouting({ channel, receiverPubkeys: receivers, relays, relayToReceivers, capacityEgress, seedable: effectiveSeedable })
       this.debugSend('yell', channelPubkey, { code, receiverPubkeys: receivers })
       return await this._privateMessage.yell({
         senderSigner: this.userSigner,
@@ -3326,7 +3328,7 @@ export class PrivateMessenger {
       const receivers = uniq(receiverPubkeys?.length
         ? receiverPubkeys
         : prepared.flatMap(publication => publication.receiverPubkeys || []))
-      const routing = await this.resolveSendRouting({ channel, receiverPubkeys: receivers, relays, relayToReceivers, signal, attemptStartedAt, onDebug, capacityEgress: capacityEgressToken })
+      const routing = await this.resolveSendRouting({ channel, receiverPubkeys: receivers, relays, relayToReceivers, signal, attemptStartedAt, onDebug, capacityEgress: capacityEgressToken, seedable })
       this.debugSend('broadcastRumor', channelPubkey, { receiverPubkeys: receivers })
       return await this._privateMessage.broadcastRumor({
         senderSigner: this.userSigner,
@@ -3359,7 +3361,7 @@ export class PrivateMessenger {
       const receivers = uniq(receiverPubkeys?.length
         ? receiverPubkeys
         : prepared.flatMap(publication => publication.receiverPubkeys || []))
-      const routing = await this.resolveSendRouting({ channel, receiverPubkeys: receivers, relays, relayToReceivers, signal, attemptStartedAt, onDebug, capacityEgress: capacityEgressToken })
+      const routing = await this.resolveSendRouting({ channel, receiverPubkeys: receivers, relays, relayToReceivers, signal, attemptStartedAt, onDebug, capacityEgress: capacityEgressToken, seedable })
       this.debugSend('broadcastEvent', channelPubkey, { receiverPubkeys: receivers })
       return await this._privateMessage.broadcastEvent({
         senderSigner: this.userSigner,
@@ -3428,7 +3430,7 @@ export class PrivateMessenger {
     const channel = this.requireWritableChannel(channelPubkey)
     if (!this.offlineRecoverySecondsFor(channel)) return null
     const receiverPubkeys = uniq([...this.knownSeeders(channelPubkey), this.userPubkey])
-    const routing = await this.resolveSendRouting({ channel, receiverPubkeys, signal })
+    const routing = await this.resolveSendRouting({ channel, receiverPubkeys, signal, seedable: false })
     this.debugSend('yell', channelPubkey, { code: SEEDER_PRESENCE_CODE, receiverPubkeys })
     return this._privateMessage.yell({
       senderSigner: backgroundSigner(this.userSigner, this._waitForForeground, signal),

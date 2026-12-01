@@ -670,9 +670,12 @@ confirmation is missing or incomplete.
 - `makeRouterEvent` and send APIs (`private-channel`, `private-message`,
   `private-messenger`, `createEventReplyPacker`) accept boolean `seedable = true`.
   `seedable: false` emits `['ns']` inside the encrypted `kind 26300` router and
-  suppresses `onPreparedSeed`; `isRouterSeedable` treats absence or `['ns', '0']`
-  as seedable and `['ns']` or `['ns', '1']` as non-seedable so both seeders and
-  watchtowers skip `onSeedEvent` without needing recipient keys.
+  suppresses `onPreparedSeed` and `recoveryRelays` mirroring; `isRouterSeedable`
+  treats absence or `['ns', '0']` as seedable and `['ns']` or `['ns', '1']` as
+  non-seedable so both seeders and watchtowers skip `onSeedEvent` without
+  needing recipient keys. `PrivateMessenger.recoveryMirrorRelays` also returns
+  `[]` for explicit-relay channels (`!channel.usesNip65WatchRelays`) because
+  seeders only watch the channel's configured relays.
 - Ephemeral control codes (`seederPresence_8mj8`, `missingMessages_ask_8mj8`,
   `missingMessages_reply_8mj8`, `fileChunksRequest_p5cc`, `fileChunksReply_p5cc`)
   always send `seedable: false` and are defensively skipped on receive when

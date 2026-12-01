@@ -697,6 +697,7 @@ function relayMapForReceivers (relayToReceivers, receivers) {
 export async function publish ({ senderSigner, imkcSigner, privateChannelSigner = senderSigner, privateChannelReaderPubkey, receivers, receiverTag, fileChunkIndex, seedable = true, onPreparedSeed, useBulkPacing = false, deletionPubkey, event, relays, relayToReceivers, recoveryRelays, expirationSeconds, temporaryStorageArea, _getIykcProofs = getIykcProofs, _publish = sendToRelays, preparedPublication, preparedPublications }) {
   if (typeof seedable !== 'boolean') throw new ValidationError('INVALID_SEEDABLE')
   const effectiveOnPreparedSeed = seedable ? onPreparedSeed : undefined
+  const effectiveRecoveryRelays = seedable ? recoveryRelays : undefined
   const normalizedDeletionPubkey = normalizeDeletionPubkey(deletionPubkey)
   const results = []
   const requestedReceivers = receiverPubkeys(receivers)
@@ -723,7 +724,7 @@ export async function publish ({ senderSigner, imkcSigner, privateChannelSigner 
         for (const seed of publication.seeds) await effectiveOnPreparedSeed({ ...seed, publication })
       }
       const targetRelays = relayMapForReceivers(relayToReceivers, targeted) || uniq(relays)
-      const publishRelays = withRecoveryRelays(targetRelays, recoveryRelays)
+      const publishRelays = withRecoveryRelays(targetRelays, effectiveRecoveryRelays)
       if (!publishRelays.length) throw new ValidationError('NO_RELAYS')
       const outcome = await publishOuterEvents({
         publication,
@@ -777,7 +778,7 @@ export async function publish ({ senderSigner, imkcSigner, privateChannelSigner 
         })) {
           events.push(wrappedEvent)
         }
-        const publishRelays = withRecoveryRelays(group.relays, recoveryRelays)
+        const publishRelays = withRecoveryRelays(group.relays, effectiveRecoveryRelays)
         const outcome = await publishOuterEvents({
           publication: publication || { events },
           publishRelays,
@@ -820,7 +821,7 @@ export async function publish ({ senderSigner, imkcSigner, privateChannelSigner 
   }
   const outcome = await publishOuterEvents({
     publication: publication || { events },
-    publishRelays: withRecoveryRelays(relays, recoveryRelays),
+    publishRelays: withRecoveryRelays(relays, effectiveRecoveryRelays),
     primaryRelays: relays,
     receivers,
     privateChannelSigner,
