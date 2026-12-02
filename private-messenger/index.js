@@ -2510,62 +2510,102 @@ export class PrivateMessenger {
     }
   }
 
-  async handleAsk (channelPubkey, message) {
-    if (message.provenance === 'hearsay') return this.enqueueRumor('message', channelPubkey, message)
-    this.trackSeederActivity(channelPubkey, message)
-    for (const extension of this.extensions) {
-      if (!extension.handleAsk) continue
-      const capacityEgress = this.createCapacityEgress()
-      try {
-        if (await extension.handleAsk(channelPubkey, message, { capacityEgress })) return
-        capacityEgress.release()
-      } catch (error) {
-        capacityEgress.release(error)
-        throw error
-      }
-    }
-    if (doesModeStoreRecoverySeeds(this.channels.get(channelPubkey)?.mode) && messageCode(message) === MISSING_MESSAGES_ASK_CODE) {
-      const capacityEgress = this.createCapacityEgress()
-      try {
-        await this.replyWithStoredSeeds(channelPubkey, message, { messenger: capacityEgress.messenger })
-      } finally {
-        capacityEgress.release()
-      }
+  async dispatchInboundRumor (type, channelPubkey, message, { source = 'live' } = {}) {
+    if (type === 'nym') {
+      await this.enqueueRumor('nym', channelPubkey, message)
       return
     }
-    await this.enqueueRumor('ask', channelPubkey, message)
-  }
+    const senderPubkey = message.senderPubkey ?? message.meta?.senderPubkey ?? message.meta?.router?.tags?.find(tag => tag[0] === 'f')?.[1]
+    const provenance = message.provenance ?? message.meta?.provenance ?? (senderPubkey ? deliveryInfo(message.event, senderPubkey).provenance : undefined)
+    const isHearsay = provenance === 'hearsay'
+    const code = messageCode(message)
 
-  async handleReply (channelPubkey, message) {
-    if (message.provenance === 'hearsay') return this.enqueueRumor('message', channelPubkey, message)
-    this.trackSeederActivity(channelPubkey, message)
-    if (messageCode(message) === MISSING_MESSAGES_REPLY_CODE) {
-      await this.consumeMissingMessagesReply(channelPubkey, message)
+    if (type === 'ask') {
+      if (isHearsay) return this.enqueueRumor('message', channelPubkey, message)
+      if (source !== 'deferred') this.trackSeederActivity(channelPubkey, message)
+      if (source === 'live') {
+        for (const extension of this.extensions) {
+          if (!extension.handleAsk) continue
+          const capacityEgress = this.createCapacityEgress()
+          try {
+            if (await extension.handleAsk(channelPubkey, message, { capacityEgress })) return
+            capacityEgress.release()
+          } catch (error) {
+            capacityEgress.release(error)
+            throw error
+          }
+        }
+        if (doesModeStoreRecoverySeeds(this.channels.get(channelPubkey)?.mode) && code === MISSING_MESSAGES_ASK_CODE) {
+          const capacityEgress = this.createCapacityEgress()
+          try {
+            await this.replyWithStoredSeeds(channelPubkey, message, { messenger: capacityEgress.messenger })
+          } finally {
+            capacityEgress.release()
+          }
+          return
+        }
+      } else if (code === MISSING_MESSAGES_ASK_CODE) {
+        return
+      }
+      await this.enqueueRumor('ask', channelPubkey, message)
       return
     }
-    await this.enqueueRumor('reply', channelPubkey, message)
-  }
 
-  async handleTell (channelPubkey, message) {
-    this.trackSeederActivity(channelPubkey, message)
-    await this.enqueueRumor('tell', channelPubkey, message)
-  }
+    if (type === 'reply') {
+      if (isHearsay) return this.enqueueRumor('message', channelPubkey, message)
+      if (source !== 'deferred') this.trackSeederActivity(channelPubkey, message)
+      if (code === MISSING_MESSAGES_REPLY_CODE) {
+        if (source !== 'seed-reply') await this.consumeMissingMessagesReply(channelPubkey, message)
+        return
+      }
+      await this.enqueueRumor('reply', channelPubkey, message)
+      return
+    }
 
-  async handleYell (channelPubkey, message) {
-    if (message.provenance === 'hearsay') return this.enqueueRumor('message', channelPubkey, message)
-    this.trackSeederActivity(channelPubkey, message)
-    if (messageCode(message) === SEEDER_PRESENCE_CODE) return
-    await this.enqueueRumor('yell', channelPubkey, message)
-  }
+    if (type === 'tell') {
+      if (source !== 'deferred') this.trackSeederActivity(channelPubkey, message)
+      await this.enqueueRumor('tell', channelPubkey, message)
+      return
+    }
 
-  async handleNym (channelPubkey, message) {
-    await this.enqueueRumor('nym', channelPubkey, message)
-  }
+    if (type === 'yell') {
+      if (isHearsay) return this.enqueueRumor('message', channelPubkey, message)
+      if (code === SEEDER_PRESENCE_CODE) {
+        if (source !== 'deferred') this.trackSeederActivity(channelPubkey, message)
+        return
+      }
+      if (source !== 'deferred') this.trackSeederActivity(channelPubkey, message)
+      await this.enqueueRumor('yell', channelPubkey, message)
+      return
+    }
 
-  async handleMessage (channelPubkey, message) {
-    if (eventType(message.event) !== 'message' && message.provenance !== 'hearsay' && (!message.senderPubkey || message.senderPubkey === message.event.pubkey)) return
-    this.trackSeederActivity(channelPubkey, message)
+    if (source === 'live' && eventType(message.event) !== 'message' && !isHearsay && (!message.senderPubkey || message.senderPubkey === message.event.pubkey)) return
+    if (source !== 'deferred') this.trackSeederActivity(channelPubkey, message)
     await this.enqueueRumor('message', channelPubkey, message)
+  }
+
+  handleAsk (channelPubkey, message) {
+    return this.dispatchInboundRumor('ask', channelPubkey, message, { source: 'live' })
+  }
+
+  handleReply (channelPubkey, message) {
+    return this.dispatchInboundRumor('reply', channelPubkey, message, { source: 'live' })
+  }
+
+  handleTell (channelPubkey, message) {
+    return this.dispatchInboundRumor('tell', channelPubkey, message, { source: 'live' })
+  }
+
+  handleYell (channelPubkey, message) {
+    return this.dispatchInboundRumor('yell', channelPubkey, message, { source: 'live' })
+  }
+
+  handleNym (channelPubkey, message) {
+    return this.dispatchInboundRumor('nym', channelPubkey, message, { source: 'live' })
+  }
+
+  handleMessage (channelPubkey, message) {
+    return this.dispatchInboundRumor('message', channelPubkey, message, { source: 'live' })
   }
 
   #deliveryPriority (type, channelPubkey, message) {
@@ -2697,6 +2737,7 @@ export class PrivateMessenger {
     const channel = this.channels.get(channelPubkey)
     if (channel?.mode === 'watchtower' && type !== 'ask') return
     const info = deliveryInfo(message.event, message.senderPubkey ?? message.meta?.senderPubkey ?? message.meta?.router?.tags?.find(tag => tag[0] === 'f')?.[1])
+    if (type === 'yell' && info.provenance !== 'hearsay' && messageCode(message) === SEEDER_PRESENCE_CODE) return
     const eventId = message.event?.id || ''
     // Exact copies are dropped; stronger provenance participates in coalescing below.
     const dedupeKey = eventId ? [channelPubkey, type, eventId, info.provenance] : null
@@ -3859,13 +3900,13 @@ export class PrivateMessenger {
         continue
       }
       if (!recovered) continue
-      await this.enqueueRumor(recovered.type, channelPubkey, {
+      await this.dispatchInboundRumor(recovered.type, channelPubkey, {
         event: recovered.event,
         outer: recovered.outer,
         ...deliveryInfo(recovered.event, recovered.meta?.senderPubkey),
         meta: { ...(recovered.meta || {}), channelPubkey, recoveredFromSeeder: message.event?.pubkey || '' },
         payload: recovered.payload
-      })
+      }, { source: 'seed-reply' })
     }
   }
 
@@ -3961,8 +4002,16 @@ export class PrivateMessenger {
       modeByPubkey: { [channelPubkey]: channel.mode },
       receivedChunkTtlMs: this.receivedChunkTtlMsFor(channel),
       receivedChunkIndexedDB: this._indexedDB,
-      onEvent: (event, outer, meta) => this.receive(channelPubkey, () => this.enqueueRumor(eventType(event), channelPubkey, { event, outer, meta, payload: parseEventContent(event) }), { event, outer }, { inboundType: eventType(event) }),
-      onNymEvent: (event, outer, meta) => this.receive(channelPubkey, () => this.enqueueRumor('nym', channelPubkey, { event, outer, meta, payload: parseEventContent(event) }), { event, outer }, { inboundType: 'nym' }),
+      onEvent: (event, outer, meta) => {
+        const type = eventType(event)
+        const message = { event, outer, meta, payload: parseEventContent(event) }
+        const sender = meta?.senderPubkey ?? meta?.router?.tags?.find(tag => tag[0] === 'f')?.[1]
+        if (type === 'yell' && messageCode(message) === SEEDER_PRESENCE_CODE && (!sender || deliveryInfo(event, sender).provenance !== 'hearsay')) {
+          return this.receiveSeederPresence(channelPubkey, message)
+        }
+        return this.receive(channelPubkey, () => this.dispatchInboundRumor(type, channelPubkey, message, { source: 'recovery' }), { event, outer }, { inboundType: type })
+      },
+      onNymEvent: (event, outer, meta) => this.receive(channelPubkey, () => this.dispatchInboundRumor('nym', channelPubkey, { event, outer, meta, payload: parseEventContent(event) }, { source: 'recovery' }), { event, outer }, { inboundType: 'nym' }),
       onSeedEvent: seed => this.receive(channelPubkey, () => this.enqueueSeed(channelPubkey, seed), seed, { inboundType: 'seed' }),
       onContentKeyUsage: usage => this.handleContentKeyUsage(channelPubkey, usage),
       onDecryptionFailure: failure => this.deferDecryption(failure),
@@ -4345,11 +4394,13 @@ export class PrivateMessenger {
               },
               onEvent: (event, outer, meta) => {
                 current()
-                return this.receive(channelPubkey, () => this.enqueueRumor(eventType(event), channelPubkey, { event, outer, meta, payload: parseEventContent(event) }), { event, outer }, { trackActivity: false, inboundType: eventType(event) })
+                const type = eventType(event)
+                const message = { event, outer, meta, payload: parseEventContent(event) }
+                return this.receive(channelPubkey, () => this.dispatchInboundRumor(type, channelPubkey, message, { source: 'deferred' }), { event, outer }, { trackActivity: false, inboundType: type })
               },
               onNymEvent: (event, outer, meta) => {
                 current()
-                return this.receive(channelPubkey, () => this.enqueueRumor('nym', channelPubkey, { event, outer, meta, payload: parseEventContent(event) }), { event, outer }, { trackActivity: false, inboundType: 'nym' })
+                return this.receive(channelPubkey, () => this.dispatchInboundRumor('nym', channelPubkey, { event, outer, meta, payload: parseEventContent(event) }, { source: 'deferred' }), { event, outer }, { trackActivity: false, inboundType: 'nym' })
               },
               onSeedEvent: seed => { current(); return this.receive(channelPubkey, () => this.enqueueSeed(channelPubkey, seed), seed, { trackActivity: false, inboundType: 'seed' }) },
               onRecovered: async record => {

@@ -11,6 +11,7 @@ import {
   SEEDER_PRESENCE_CODE,
   MISSING_MESSAGES_ASK_CODE,
   MISSING_MESSAGES_REPLY_CODE,
+  ROUTER_SEED_RECORD_TYPE,
   createMissingMessageReplyPacker
 } from '../private-messenger/index.js'
 import { FILE_CHUNKS_REQUEST_CODE, FILE_CHUNKS_REPLY_CODE } from '../private-messenger/file/index.js'
@@ -419,6 +420,240 @@ test('private-messenger skips recoveryMirrorRelays on explicit-relay channels an
     const nip65Broadcasts = publishedCalls.filter(call => call.op === 'broadcastRumor')
     assert.equal(nip65Broadcasts.length, 1)
     assert.deepEqual(nip65Broadcasts[0].options.recoveryRelays, ['wss://seeder-mirror.example'])
+  } finally {
+    await messenger.close()
+  }
+})
+
+test('unified inbound dispatch filters internal protocol controls across recovery, seed replies, deferred decryption and direct enqueue', async () => {
+  const user = makeSigner()
+  const peer = makeSigner()
+  const channel = makeSigner()
+  const userPubkey = await user.getPublicKey()
+  const peerPubkey = await peer.getPublicKey()
+  const channelPubkey = await channel.getPublicKey()
+
+  let unwrapIndex = 0
+  const seedReplayEvents = [
+    {
+      id: 'seed-presence',
+      kind: privateMessage.TELL_KIND,
+      pubkey: peerPubkey,
+      created_at: 1001,
+      tags: [['h', SEEDER_PRESENCE_CODE]],
+      content: JSON.stringify({ code: SEEDER_PRESENCE_CODE, payload: { mode: 'seeder' } })
+    },
+    {
+      id: 'seed-ask',
+      kind: privateMessage.ASK_KIND,
+      pubkey: peerPubkey,
+      created_at: 1002,
+      tags: [['h', MISSING_MESSAGES_ASK_CODE]],
+      content: JSON.stringify({ code: MISSING_MESSAGES_ASK_CODE, payload: { since: 100, until: 200 } })
+    },
+    {
+      id: 'seed-nested-reply',
+      kind: privateMessage.REPLY_KIND,
+      pubkey: peerPubkey,
+      created_at: 1003,
+      tags: [['h', MISSING_MESSAGES_REPLY_CODE]],
+      content: JSON.stringify({ code: MISSING_MESSAGES_REPLY_CODE, payload: { index: 0, isLast: true, jsonl: '' } })
+    },
+    {
+      id: 'seed-real-yell',
+      kind: privateMessage.TELL_KIND,
+      pubkey: peerPubkey,
+      created_at: 1004,
+      tags: [['h', 'app_sync_push']],
+      content: JSON.stringify({ code: 'app_sync_push', payload: { ok: true } })
+    }
+  ]
+
+  let recoveryEventsToEmit = []
+
+  const messenger = await new PrivateMessenger({
+    _indexedDB: new IDBFactory(),
+    useContentKeys: false,
+    _privateChannel: {
+      ...privateChannel,
+      fetch: async () => [],
+      fetchHistory: async options => {
+        for (const item of recoveryEventsToEmit) {
+          await options.onEvent(item.event, item.outer, item.meta)
+        }
+        return { events: [], complete: true }
+      },
+      unwrapEvent: async () => {
+        const next = seedReplayEvents[unwrapIndex++]
+        return next || null
+      }
+    },
+    _privateMessage: {
+      watch: async () => () => {},
+      unwatch: () => {}
+    }
+  }).init({
+    userSigner: user,
+    channels: [{ signer: channel, relays: ['wss://relay.example'], mode: 'client', seeders: [peerPubkey] }]
+  })
+
+  try {
+    // 1. Offline recovery path: seederPresence_8mj8 updates seeder presence without enqueuing;
+    //    missingMessages_ask_8mj8 & missingMessages_reply_8mj8 do not leak into the inbox;
+    //    real app yell IS enqueued.
+    recoveryEventsToEmit = [
+      {
+        event: {
+          id: 'rec-presence',
+          kind: privateMessage.TELL_KIND,
+          pubkey: peerPubkey,
+          created_at: 2001,
+          tags: [['h', SEEDER_PRESENCE_CODE]],
+          content: JSON.stringify({ code: SEEDER_PRESENCE_CODE, payload: { mode: 'seeder' } })
+        },
+        outer: { id: 'outer-rec-presence', created_at: 2001 },
+        meta: { senderPubkey: peerPubkey }
+      },
+      {
+        event: {
+          id: 'rec-ask',
+          kind: privateMessage.ASK_KIND,
+          pubkey: peerPubkey,
+          created_at: 2002,
+          tags: [['h', MISSING_MESSAGES_ASK_CODE]],
+          content: JSON.stringify({ code: MISSING_MESSAGES_ASK_CODE, payload: { since: 100, until: 200 } })
+        },
+        outer: { id: 'outer-rec-ask', created_at: 2002 },
+        meta: { senderPubkey: peerPubkey }
+      },
+      {
+        event: {
+          id: 'rec-reply',
+          kind: privateMessage.REPLY_KIND,
+          pubkey: peerPubkey,
+          created_at: 2003,
+          tags: [['h', MISSING_MESSAGES_REPLY_CODE]],
+          content: JSON.stringify({ code: MISSING_MESSAGES_REPLY_CODE, payload: { index: 0, isLast: true, jsonl: '' } })
+        },
+        outer: { id: 'outer-rec-reply', created_at: 2003 },
+        meta: { senderPubkey: peerPubkey }
+      },
+      {
+        event: {
+          id: 'rec-real-yell',
+          kind: privateMessage.TELL_KIND,
+          pubkey: peerPubkey,
+          created_at: 2004,
+          tags: [['h', 'app_sync_push']],
+          content: JSON.stringify({ code: 'app_sync_push', payload: { from: 'recovery' } })
+        },
+        outer: { id: 'outer-rec-real', created_at: 2004 },
+        meta: { senderPubkey: peerPubkey }
+      }
+    ]
+
+    const fetchOpts = messenger.recoveryFetchOptions({
+      channelPubkey,
+      channel: messenger.channels.get(channelPubkey),
+      relays: ['wss://relay.example'],
+      since: 0,
+      until: 9999
+    })
+    for (const item of recoveryEventsToEmit) {
+      await fetchOpts.onEvent(item.event, item.outer, item.meta)
+    }
+
+    const recDelivery = await messenger.nextMessage()
+    assert.equal(recDelivery?.message?.event?.id, 'rec-real-yell')
+    await recDelivery.ack()
+    assert.equal(await messenger.nextMessage(), null)
+
+    // 2. Seed-reply path (legacy seeds containing control messages): only real app yell enters inbox.
+    const makeRouterRow = index => JSON.stringify({
+      recordType: ROUTER_SEED_RECORD_TYPE,
+      router: {
+        kind: 26300,
+        pubkey: '1'.repeat(64),
+        created_at: 1001 + index,
+        tags: [['f', peerPubkey], ['c', '0', '1']],
+        content: Buffer.from(`["payload"]\n${JSON.stringify([userPubkey, 'cipher'])}\n`).toString('base64')
+      }
+    })
+    const jsonl = seedReplayEvents.map((_, index) => makeRouterRow(index)).join('\n') + '\n'
+    await messenger.consumeMissingMessagesReply(channelPubkey, {
+      event: { id: 'reply-wrapper', kind: privateMessage.REPLY_KIND, pubkey: peerPubkey, created_at: 2100, tags: [['q', 'q1']], content: '' },
+      outer: { id: 'outer-reply-wrapper', created_at: 2100 },
+      senderPubkey: peerPubkey,
+      meta: { channelPubkey },
+      payload: { code: MISSING_MESSAGES_REPLY_CODE, payload: { index: 0, isLast: true, jsonl } }
+    })
+
+    const seedDelivery = await messenger.nextMessage()
+    assert.equal(seedDelivery?.message?.event?.id, 'seed-real-yell')
+    await seedDelivery.ack()
+    assert.equal(await messenger.nextMessage(), null)
+
+    // 3. Deferred decryption path: dispatchInboundRumor({ source: 'deferred' }) drops controls and delivers real yells.
+    await messenger.dispatchInboundRumor('yell', channelPubkey, {
+      event: {
+        id: 'def-presence',
+        kind: privateMessage.TELL_KIND,
+        pubkey: peerPubkey,
+        created_at: 3001,
+        tags: [['h', SEEDER_PRESENCE_CODE]],
+        content: JSON.stringify({ code: SEEDER_PRESENCE_CODE, payload: {} })
+      },
+      outer: { id: 'outer-def-presence', created_at: 3001 },
+      meta: { senderPubkey: peerPubkey },
+      payload: { code: SEEDER_PRESENCE_CODE, payload: {} }
+    }, { source: 'deferred' })
+    await messenger.dispatchInboundRumor('ask', channelPubkey, {
+      event: {
+        id: 'def-ask',
+        kind: privateMessage.ASK_KIND,
+        pubkey: peerPubkey,
+        created_at: 3002,
+        tags: [['h', MISSING_MESSAGES_ASK_CODE]],
+        content: JSON.stringify({ code: MISSING_MESSAGES_ASK_CODE, payload: {} })
+      },
+      outer: { id: 'outer-def-ask', created_at: 3002 },
+      meta: { senderPubkey: peerPubkey },
+      payload: { code: MISSING_MESSAGES_ASK_CODE, payload: {} }
+    }, { source: 'deferred' })
+    await messenger.dispatchInboundRumor('yell', channelPubkey, {
+      event: {
+        id: 'def-real-yell',
+        kind: privateMessage.TELL_KIND,
+        pubkey: peerPubkey,
+        created_at: 3003,
+        tags: [['h', 'app_sync_push']],
+        content: JSON.stringify({ code: 'app_sync_push', payload: { from: 'deferred' } })
+      },
+      outer: { id: 'outer-def-real', created_at: 3003 },
+      meta: { senderPubkey: peerPubkey },
+      payload: { code: 'app_sync_push', payload: { from: 'deferred' } }
+    }, { source: 'deferred' })
+
+    const defDelivery = await messenger.nextMessage()
+    assert.equal(defDelivery?.message?.event?.id, 'def-real-yell')
+    await defDelivery.ack()
+    assert.equal(await messenger.nextMessage(), null)
+
+    // 4. Defensive enqueueRumor guard blocks direct seederPresence_8mj8 yell admission.
+    await messenger.enqueueRumor('yell', channelPubkey, {
+      event: {
+        id: 'direct-presence',
+        kind: privateMessage.TELL_KIND,
+        pubkey: peerPubkey,
+        created_at: 4001,
+        tags: [['h', SEEDER_PRESENCE_CODE]],
+        content: JSON.stringify({ code: SEEDER_PRESENCE_CODE, payload: {} })
+      },
+      outer: { id: 'outer-direct-presence', created_at: 4001 },
+      senderPubkey: peerPubkey,
+      payload: { code: SEEDER_PRESENCE_CODE, payload: {} }
+    })
+    assert.equal(await messenger.nextMessage(), null)
   } finally {
     await messenger.close()
   }

@@ -684,6 +684,14 @@ confirmation is missing or incomplete.
   decrypted even if a legacy/buggy peer omitted `['ns']`. Optional synchronous
   `resolveInboundSeedable` lets consumers apply the same defensive skip to their
   own control codes (fail-open with `onError` on invalid results/errors).
+- All four inbound rumor paths (`watch()`, `recoverOffline`,
+  `consumeMissingMessagesReply`, `retryPendingDecryptions`) route through one
+  shared `dispatchInboundRumor(type, channelPubkey, message, { source })` so
+  internal protocol controls (`seederPresence_8mj8`, `missingMessages_ask_8mj8`,
+  `missingMessages_reply_8mj8`) are handled or filtered identically and never
+  leak into the durable application inbox on recovery, seed-reply or deferred
+  decryption paths; `enqueueRumor` also guards against direct `seederPresence_8mj8`
+  yell admission.
 - `nextMessage({ priorities })` and `messages({ priorities })` accept a non-empty
   subset of `['normal', 'lower', 'lowest']` (validated with
   `INVALID_DELIVERY_PRIORITIES`), and `supportsPriorityLanes` advertises this
